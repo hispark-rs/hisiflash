@@ -2,6 +2,8 @@
 
 本文档对比 esptool、espflash、fbb_burntool、ws63flash 四个项目的功能，用于指导 hisiflash 的设计。
 
+> 当前实现边界：hisiflash 的“已实现”表示代码路径和主机侧自动化测试存在，不自动等同于实机验证。当前仅 `ws63` 串口 profile 标记为 `ProtocolTested`，仍未声明 HIL 通过；其他可选串口 profile 为 `Configured`。`bs25` 的 TypeSix 后端以及所有 profile 的 USB DFU 后端均为 `Unavailable`。
+
 ## 0. fbb_burntool CLI 参数完整对比
 
 > 本节基于 fbb_burntool 源代码（`code/main.cpp`）中的实际 CLI 参数定义，与 hisiflash 当前实现进行逐一比对。
@@ -12,15 +14,15 @@
 |---|---|---|---|---|
 | `-com:<n>` | 值参数 | COM 口编号（Windows），如 `-com:3` → COM3 | `-p/--port <path>` | ✅ 已实现（跨平台路径形式）|
 | `-bin:<path>` | 值参数 | 固件包/bin 文件路径（FWPKG 或裸 bin）| `flash <firmware>` / `write --bin` | ✅ 已实现 |
-| `-chiptype:<type>` | 值参数 | 目标芯片型号（如 WS63、BS2X、BS25）| `-c/--chip <chip>` | ✅ 已实现 |
+| `-chiptype:<type>` | 值参数 | 目标芯片型号（如 WS63、BS2X、BS25）| `-c/--chip <profile>` | ✅ profile 选择已实现；BS25 会因 TypeSix unavailable 明确失败 |
 | `-signalbaud:<rate>` | 值参数 | UART 波特率（等同于 `-baud`）| `-b/--baud <rate>` | ✅ 已实现 |
-| `-erasemode:<n>` | 值参数 | 擦除模式：`0`=按固件包参数擦除（normal）；`1`=先全片擦除再烧写；`2`=不擦除（需 flash 已为空）| `flash`（默认 normal）/ `erase --all` | ⚠️ 部分实现（无独立 erasemode 参数，仅有 `erase --all`）|
+| `-erasemode:<n>` | 值参数 | 擦除模式：`0`=按固件包参数擦除（normal）；`1`=先全片擦除再烧写；`2`=不擦除（需 flash 已为空）| `--erase-mode normal\|all\|none\|maintenance`（也接受 0/1/2/3） | ✅ 已实现并增加 maintenance |
 | `-onlyeraseall` | 开关 | 仅全片擦除，不烧写任何文件 | `erase --all` | ✅ 已实现 |
 | `-onlyburn:<filter>` | 值参数 | 仅烧写指定名称的分区/文件，逗号分隔 | `flash --filter <names>` | ✅ 已实现 |
-| `-reset` | 开关 | 烧写完成后复位设备 | 默认行为（烧写后自动复位）| ✅ 已实现（默认开启，暂无禁用选项）|
+| `-reset` | 开关 | 烧写完成后复位设备 | 烧录/写入默认复位，可用 `--no-reset` 禁用；`erase/read --reset` 显式启用 | ✅ 已实现 |
 | `-switchafterloader` | 开关 | 下载 Loader 后再切换波特率（兼容 Hi3863/Hi3516）| `flash --late-baud` | ✅ 已实现 |
-| `-beforereset` | — | **源码中不存在此参数**，可能是文档误记或旧版本特性 | — | ❌ 原工具不存在 |
-| `-packagesize:<n>` | 值参数 | YMODEM 每包数据大小（字节），可选值：1024/2048/4096/8192；3x 芯片可选 4096/20480 | — | ❌ 未实现（hisiflash 固定使用 1024）|
+| `-beforereset` | — | **源码中不存在此参数**，可能是文档误记或旧版本特性 | hisiflash 独立提供 `--before-reset` / `--no-before-reset` | ✅ hisiflash 扩展 |
+| `-packagesize:<n>` | 值参数 | YMODEM 每包数据大小（字节），可选值：1024/2048/4096/8192；3x 芯片可选 4096/20480 | `--packet-size 1024\|2048\|4096\|8192` | ✅ 已实现（不含 20480）|
 
 ### 0.2 fbb_burntool 全量 CLI 参数清单
 
@@ -117,21 +119,21 @@
 | 固件路径 | `-bin:<path>` | ✅ `flash <firmware>` | — |
 | 芯片类型 | `-chiptype:<type>` | ✅ `-c/--chip` | — |
 | 波特率 | `-signalbaud:<rate>` / `-baud:<rate>` | ✅ `-b/--baud` | — |
-| 擦除模式选择 | `-erasemode:<0\|1\|2>` | ⚠️ 无统一选项，需 `-onlyeraseall` 替代 | P1 |
+| 擦除模式选择 | `-erasemode:<0\|1\|2>` | ✅ `--erase-mode normal\|all\|none\|maintenance` | — |
 | 仅全擦 | `-onlyeraseall` | ✅ `erase --all` | — |
 | 仅烧写指定分区 | `-onlyburn:<name>` | ✅ `flash --filter <names>` | — |
-| 烧写后复位 | `-reset` | ✅ 默认行为 | — |
+| 烧写后复位 | `-reset` | ✅ 烧录/写入默认开启并可 `--no-reset`；erase/read 由 `--reset` 开启 | — |
 | Loader 后切速 | `-switchafterloader` | ✅ `flash --late-baud` | — |
-| 包大小配置 | `-packagesize:<n>` | ❌ 固定 1024 字节 | P2 |
-| 打断间隔配置 | `-burninterval:<ms>` / `-2ms` | ❌ 无 | P2 |
+| 包大小配置 | `-packagesize:<n>` | ✅ `--packet-size` 支持 1024/2048/4096/8192 | — |
+| 打断间隔配置 | `-burninterval:<ms>` / `-2ms` | ✅ `--burn-interval` 支持 1–30 ms，默认 10 ms | — |
 | 连接超时配置 | `-timeout:<ms>` | ❌ 无 | P2 |
 | 定时读取串口 | `-forceread:<ms>` | ❌ 无 | P3 |
 | TCP/IP 连接 | `-ipaddr` / `-ipport` | ❌ 规划 P2 | P2 |
-| USB DFU | `-dfu` / `-bs25dfu` / `-bs21dfu` | ❌ 规划 P2 | P2 |
+| USB DFU | `-dfu` / `-bs25dfu` / `-bs21dfu` | ❌ 所有 profile 明确为 unavailable | P2 |
 | JLink 调试器 | `-jlinkpath` | ❌ 规划 P3 | P3 |
 | SLE 无线烧写 | `-sle` / `-address` | ❌ 规划 P3 | P3 |
 | eFuse 读取 | `-readefuse` / `-startbit` / `-bitwidth` | ❌ 规划 P3 | P3 |
-| Flash 导出 | `-export` / `-target` / `-addr` / `-size` | ❌ 未规划 | P3 |
+| Flash 导出 | `-export` / `-target` / `-addr` / `-size` | ✅ WS63 `read --address --size --output`；范围受限、完整文件 no-clobber 发布 | — |
 
 > **注:** `-beforereset` 参数在 fbb_burntool 源码中不存在，可能是文档误记。`-erasemode` 整数值：`0`=normal（按包配置擦），`1`=先全擦再烧，`2`=完全不擦。
 
@@ -139,7 +141,7 @@
 
 ## 1. 项目基本信息对比
 
-| 特性 | esptool | espflash | fbb_burntool | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | fbb_burntool | ws63flash | hisiflash（当前） |
 |------|---------|----------|--------------|-----------|------------------|
 | 语言 | Python | Rust | Qt/C++ | C (GNU) | Rust |
 | 界面 | CLI | CLI + Lib | GUI | CLI | CLI + Lib |
@@ -178,15 +180,15 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 
 ## 3. 连接方式对比
 
-| 连接方式 | esptool | espflash | fbb_burntool | ws63flash | hisiflash (规划) |
+| 连接方式 | esptool | espflash | fbb_burntool | ws63flash | hisiflash（当前） |
 |----------|---------|----------|--------------|-----------|------------------|
-| 串口 (UART) | ✅ | ✅ | ✅ | ✅ | ✅ P0 |
-| USB CDC | ✅ | ✅ | ❌ | ❌ | ✅ P1 |
+| 串口 (UART) | ✅ | ✅ | ✅ | ✅ | ✅ profile-dependent；仅 WS63 为 `ProtocolTested` |
+| USB CDC/USB 转串口 | ✅ | ✅ | ❌ | ❌ | ⚠️ 作为 OS 串口端点使用，不是独立 USB 后端 |
 | USB JTAG | ✅ | ✅ | ❌ | ❌ | ❌ |
-| USB DFU | ❌ | ❌ | ✅ | ❌ | ✅ P2 |
-| TCP/IP | ✅ (RFC2217) | ❌ | ✅ | ❌ | ✅ P2 |
-| JLink | ❌ | ❌ | ✅ | ❌ | ✅ P3 |
-| WiFi (SLE) | ❌ | ❌ | ✅ | ❌ | ✅ P3 |
+| USB DFU | ❌ | ❌ | ✅ | ❌ | ❌ 所有 profile 为 `Unavailable` |
+| TCP/IP | ✅ (RFC2217) | ❌ | ✅ | ❌ | ❌（规划 P2）|
+| JLink | ❌ | ❌ | ✅ | ❌ | ❌（规划 P3）|
+| WiFi (SLE) | ❌ | ❌ | ✅ | ❌ | ❌（规划 P3）|
 
 ## 4. 核心命令对比
 
@@ -195,10 +197,10 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 | 命令 | esptool | espflash | fbb_burntool | ws63flash | hisiflash |
 |------|---------|----------|--------------|-----------|-----------|
 | 烧写固件 | `write_flash` | `flash` | `-bin:<path>` CLI | `--flash` | `flash` |
-| 读取Flash | `read_flash` | `read-flash` | `-export` CLI | ❌ | ❌（规划）|
+| 读取Flash | `read_flash` | `read-flash` | `-export` CLI | ❌ | `read`（仅 WS63；有界、完整文件发布、不覆盖）|
 | 擦除全部 | `erase_flash` | `erase-flash` | `-onlyeraseall` CLI | `--erase` | `erase --all` |
 | 擦除区域 | `erase_region` | `erase-region` | ❌ | ❌ | ❌（规划）|
-| 擦除模式控制 | ❌ | ❌ | `-erasemode:<0\|1\|2>` | ❌ | ❌（规划 P1）|
+| 擦除模式控制 | ❌ | ❌ | `-erasemode:<0\|1\|2>` | ❌ | `--erase-mode`：normal/all/none/maintenance |
 | 分区过滤烧写 | ❌ | ❌ | `-onlyburn:<name>` | ❌ | `flash --filter` |
 | CRC 预检（跳过） | `verify_flash` | `--no-verify` | ❌ | ❌ | `flash --skip-verify` |
 | 裸机烧写 | ❌ | ❌ | ❌ | `--write` | `write` |
@@ -227,7 +229,7 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 
 | 命令 | esptool | espflash | fbb_burntool | hisiflash |
 |------|---------|----------|--------------|-----------|
-| 复位 | `--after hard_reset` | `reset` | `-reset` CLI | ❌（规划）烧写后自动复位 |
+| 复位 | `--after hard_reset` | `reset` | `-reset` CLI | profile AT reset + SEBOOT reset；前后策略可独立控制 |
 | 保持复位 | ❌ | `hold-in-reset` | ❌ | ❌（规划）|
 | 加载到RAM | `load_ram` | ❌ | ❌ | ❌（规划）|
 | 运行 | `run` | ❌ | ❌ | ❌（规划）|
@@ -247,7 +249,7 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 | 命令 | esptool (espefuse) | espflash | fbb_burntool | hisiflash |
 |------|-------------------|----------|--------------|-----------|
 | 读eFuse | `espefuse.py summary` | 内置 | `-readefuse -startbit -bitwidth` CLI | ❌（规划 P3）|
-| 写eFuse | `espefuse.py burn_efuse` | ❌ | ✅ GUI | ❌（规划 P3）|
+| 写eFuse | `espefuse.py burn_efuse` | ❌ | ✅ GUI | FWPKG OTP/eFuse 分区可写，但默认拒绝，需 `--allow-irreversible`；无独立命令 |
 | 安全信息 | `get_security_info` | ❌ | ❌ | ❌（规划）|
 | 签名 | `espsecure.py` | ❌ | ❌ | ❌（规划）|
 | 加密 | `espsecure.py` | ❌ | ✅ | ❌（规划）|
@@ -256,9 +258,9 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 
 | 格式 | esptool | espflash | fbb_burntool | hisiflash |
 |------|---------|----------|--------------|-----------|
-| ELF | ✅ | ✅ | ❌ | ✅ P1 |
+| ELF | ✅ | ✅ | ❌ | ❌ |
 | BIN | ✅ | ✅ | ✅ | ✅ P0 |
-| Intel HEX | ✅ | ❌ | ✅ | ✅ P1 |
+| Intel HEX | ✅ | ❌ | ✅ | ❌ |
 | ESP Image | ✅ | ✅ | ❌ | ❌ |
 | FWPKG | ❌ | ❌ | ✅ | ✅ P0 |
 | UF2 | ✅ | ❌ | ❌ | ❌ |
@@ -279,7 +281,7 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 - `configure/` 目录下的配置
 - GUI 设置保存
 
-### hisiflash (规划)
+### hisiflash（当前）
 - `hisiflash.toml` - 项目配置
 - `hisiflash_ports.toml` - 串口配置
 - 全局配置: `~/.config/hisiflash/config.toml`
@@ -310,11 +312,17 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 - MCU 系列
 - SLE 系列
 
-### hisiflash (规划)
-- Phase 1: WIFI5GNB, 基础芯片
-- Phase 2: LUOFU, XILING, EMEI
-- Phase 3: TG 系列, MCU
-- Phase 4: SLE 及其他扩展
+### hisiflash（当前 profile 注册表）
+
+| Profile | 后端/可用性 | 验证状态 | Readback | USB DFU |
+|---|---|---|---|---|
+| `ws63` | WS63 SEBOOT，可用 | `ProtocolTested`（非 HIL） | 可用 | 不可用 |
+| `ws53`, `hi2113`, `hi2131`, `hi2131c`, `hi3322`/`3322`, `hi3372`, `nb17`, `nb17e`, `nb18`, `socmn2`, `sw21` | 共享 WS63 SEBOOT，可用 | `Configured` | 不可用 | 不可用 |
+| `bs20`, `bs20c`, `bs20h`, `bs2x`, `bs21`, `bs21a`, `bs21e`, `bs22`, `bs26`, `bs27a` | 共享 WS63 SEBOOT，可用 | `Configured` | 不可用 | 不可用 |
+| `bs25` | TypeSix 后端未实现，串口不可用 | `Configured` | 不可用 | 不可用 |
+| `sw39`, `generic/auto` | 兼容占位，不向 CLI 提供后端 | `Configured` | 不可用 | 不可用 |
+
+“共享后端可用”表示软件可以选择该路径，不表示对应产品已通过烧录实测。必须按具体型号完成 HIL 后，才能把验证状态提升为 `HardwareValidated`。
 
 ## 8. 架构特点对比
 
@@ -350,38 +358,37 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
   - 无法脚本自动化
   - 闭源
 
-### hisiflash (规划) 设计目标
-- 结合 esptool 的功能完整性
-- 采用 espflash 的 Rust 架构
-- 支持 fbb_burntool 的连接方式
-- 跨平台 + CLI + 库
+### hisiflash 当前架构与后续目标
+- 当前采用 Rust、trait 端口抽象、独立库与 CLI 的跨平台结构。
+- 当前传输后端是串口；TCP、DFU、JLink、SLE 尚未实现。
+- chip profile 将协议、能力可用性和验证级别分开，避免以型号名称推断未验证能力。
 
 ## 9. 人体工程学对比 (Ergonomics)
 
 ### 9.1 CLI 交互体验
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **进度显示** | 文本百分比 `[=>  ] 75%` | 彩色进度条 | 原地更新百分比 | 彩色进度条 ✅ |
 | **颜色输出** | 基础 ANSI | ✅ 丰富 (crossterm) | ❌ | ✅ 丰富 |
 | **表格输出** | ❌ | ✅ (comfy-table) | 简单 ASCII | ❌ |
-| **输出折叠** | ✅ Stage 折叠 | ❌ | ❌ | ✅ P2 |
+| **输出折叠** | ✅ Stage 折叠 | ❌ | ❌ | ❌（规划 P2）|
 | **详细模式** | `-v` | `RUST_LOG=debug` | `-v/-vv/-vvv` | `-v/-vv/-vvv` ✅ |
 | **静默模式** | `-q` | ❌ | ❌ | `-q/--quiet` ✅ |
 
 ### 9.2 交互式功能
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
-| **交互式串口选择** | ❌ | ✅ (dialoguer) | ❌ | ✅ P1 |
-| **已知设备高亮** | ❌ | ✅ 粗体显示 | ❌ | ✅ P1 |
-| **确认提示** | ❌ | ✅ 记住串口/确认端口 | ❌ | ✅ P1 |
+| **交互式串口选择** | ❌ | ✅ (dialoguer) | ❌ | ✅ 已实现 |
+| **已知设备高亮** | ❌ | ✅ 粗体显示 | ❌ | ✅ 已实现 |
+| **确认提示** | ❌ | ✅ 记住串口/确认端口 | ❌ | ✅ 已实现 |
 | **非交互模式** | 默认 | `--non-interactive` | 默认 | `--non-interactive` |
 | **Ctrl-C 处理** | 基础 | ✅ 光标恢复 | 基础 | ✅ 优雅退出 |
 
 ### 9.3 自动检测与智能功能
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **芯片自动检测** | ✅ Magic 值 | ✅ | ❌ 需指定 | ✅ 从文件名推断 |
 | **Flash 大小检测** | ✅ JEDEC ID | ✅ | ❌ | ❌ P2 |
@@ -392,23 +399,23 @@ ws63flash 是通过逆向 BurnTool 实现的 WS63 烧写工具，功能简洁但
 
 ### 9.4 错误处理与提示
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **错误美化** | 基础 | ✅ miette fancy | 基础 perror | ✅ anyhow+thiserror |
-| **故障排除链接** | ✅ 链接到文档 | ❌ | ❌ | ✅ P2 |
+| **故障排除链接** | ✅ 链接到文档 | ❌ | ❌ | ❌（规划 P2）|
 | **Linux 权限提示** | ✅ dialout 提示 | ❌ | ❌ | ✅ |
-| **建议修复操作** | ❌ | ❌ | ❌ | ✅ P2 |
-| **安全检查警告** | ✅ Secure Boot | ❌ | ❌ | ✅ P3 |
+| **建议修复操作** | ❌ | ❌ | ❌ | ❌（规划 P2）|
+| **安全检查警告** | ✅ Secure Boot | ❌ | ❌ | ✅ OTP/eFuse 默认拒绝并要求显式授权 |
 
 ### 9.5 配置与环境变量
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **环境变量** | ✅ 完整 | ✅ 基础 | ❌ | ✅ 完整 |
 | **配置文件** | ✅ esptool.cfg | ✅ TOML | ❌ | ✅ TOML |
 | **本地配置** | ✅ 当前目录 | ✅ 工作区 | ❌ | ✅ |
 | **全局配置** | ✅ ~/.config | ✅ ~/.config | ❌ | ✅ |
-| **串口记忆** | ❌ | ✅ 保存到配置 | ❌ | ✅ P1 |
+| **串口记忆** | ❌ | ✅ 保存到配置 | ❌ | ✅ 已实现 |
 | **项目配置分离** | ❌ | ✅ espflash_ports.toml | ❌ | ✅ |
 
 **esptool 环境变量:**
@@ -429,17 +436,17 @@ HISIFLASH_PORT, HISIFLASH_BAUD, HISIFLASH_CHIP, HISIFLASH_LANG, HISIFLASH_NON_IN
 
 ### 9.6 Shell 补全与 CLI 辅助
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **Shell 补全** | ❌ | ✅ Bash/Zsh/Fish/PowerShell | ❌ | ✅ completions 子命令 |
 | **串口 Tab 补全** | ❌ | ❌ | ❌ | ❌ P2 |
 | **波特率补全** | ✅ | ❌ | ✅ 列出可用 | ❌ |
 | **芯片名补全** | ❌ | ❌ | N/A | ✅（ValueEnum 自动）|
-| **@ 文件参数** | ✅ `@args.txt` | ❌ | ❌ | ✅ P3 |
+| **@ 文件参数** | ✅ `@args.txt` | ❌ | ❌ | ❌（规划 P3）|
 
 ### 9.7 数值解析
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **十六进制** | ✅ 0x | ✅ 0x/0X | ✅ 0x | ✅ |
 | **下划线分隔** | ❌ | ✅ `0x12_34` | ❌ | ✅ |
@@ -448,33 +455,34 @@ HISIFLASH_PORT, HISIFLASH_BAUD, HISIFLASH_CHIP, HISIFLASH_LANG, HISIFLASH_NON_IN
 
 ### 9.8 烧写后操作
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **烧写后监控** | ❌ | ✅ `-M/--monitor` | ❌ | ✅ `flash --monitor` |
 | **烧写后验证** | ✅ 内置 | ✅ `--no-verify` 禁用 | ❌ | ⚠️ `--skip-verify` 禁用 CRC 预检（非读回验证）|
 | **校验和跳过** | ❌ | ✅ 匹配则跳过 | ❌ | ❌ P2 |
-| **自动复位** | ✅ `--after` | ✅ 默认 | ✅ | ✅ 烧写后自动复位 |
+| **自动复位** | ✅ `--after` | ✅ 默认 | ✅ | ✅ flash/write 默认，可 `--no-reset`；erase/read 用 `--reset` |
 | **保持 stub** | ✅ `--after no_reset_stub` | ❌ | N/A | N/A |
 
 ### 9.9 串口监控功能
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
-| **独立 monitor 命令** | ❌ | ✅ | ❌ | ✅ P1 |
+| **独立 monitor 命令** | ❌ | ✅ | ❌ | ✅ 已实现 |
 | **快捷键复位** | N/A | ✅ Ctrl+R | N/A | ✅ |
-| **defmt 支持** | N/A | ✅ | N/A | ✅ P3 |
-| **地址解析** | N/A | ✅ ELF 符号 | N/A | ✅ P3 |
-| **外部处理器** | N/A | ✅ `--processors` | N/A | ✅ P3 |
+| **defmt 支持** | N/A | ✅ | N/A | ❌（规划 P3）|
+| **地址解析** | N/A | ✅ ELF 符号 | N/A | ❌（规划 P3）|
+| **外部处理器** | N/A | ✅ `--processors` | N/A | ❌（规划 P3）|
 
 ### 9.10 重试与超时机制
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **连接重试** | ✅ 7次默认 | ✅ | ❌ | ✅ 7次（硬编码）|
 | **可配置重试次数** | ✅ 环境变量 | ❌ | ❌ | ❌ P2 |
 | **写块重试** | ✅ 3次 | ❌ | ❌ | ✅ 3次（硬编码）|
 | **动态超时** | ✅ 按大小计算 | ❌ | 固定超时 | ❌ P2 |
-| **自定义复位序列** | ✅ 配置文件 | ❌ | ❌ | ✅ P3 |
+| **握手控制间隔** | 可配置 | ❌ | 固定 | ✅ `--burn-interval` 1–30 ms |
+| **复位序列** | ✅ 配置文件 | ❌ | ❌ | ⚠️ profile 定义 AT 命令，可选 Auto/Always/Never；暂不支持用户自定义命令 |
 
 **esptool 超时配置:**
 ```ini
@@ -488,16 +496,16 @@ connect_attempts = 7
 
 ### 9.11 更新与版本
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
-| **自动更新检查** | ❌ | ✅ update-informer | ❌ | ✅ P3 |
+| **自动更新检查** | ❌ | ✅ update-informer | ❌ | ❌（规划 P3）|
 | **跳过更新检查** | N/A | ✅ `-S` | N/A | ✅ |
 | **版本信息** | ✅ `--version` | ✅ | ✅ | ✅ |
 | **构建信息** | ❌ | ❌ | ✅ git 版本 | ✅ git hash |
 
 ### 9.12 特殊 CLI 特性
 
-| 特性 | esptool | espflash | ws63flash | hisiflash (规划) |
+| 特性 | esptool | espflash | ws63flash | hisiflash（当前） |
 |------|---------|----------|-----------|------------------|
 | **命令分组** | ✅ Basic/Advanced | ❌ | ❌ | ✅ |
 | **选项分组** | ✅ rich_click | ❌ | ❌ | ✅ |
@@ -580,7 +588,7 @@ connect_attempts = 7
 
 以下是对比分析中发现的遗漏功能，应在 hisiflash 中考虑实现：
 
-### 12.1 高优先级 (P0-P1) ✅ 已完成
+### 13.1 高优先级 (P0-P1) ✅ 已完成
 
 | 功能 | 来源 | 说明 | 状态 |
 |------|------|------|------|
@@ -595,8 +603,15 @@ connect_attempts = 7
 | **配置文件支持** | espflash | TOML 配置 (local + global) | ✅ 已实现 |
 | **静默模式** | espflash | `-q/--quiet` | ✅ 已实现 |
 | **端口确认** | espflash | `--confirm-port` | ✅ 已实现 |
+| **数据驱动 chip profile** | fbb_burntool | 具体型号、协议、reset、波特率和能力分离 | ✅ 已实现；验证状态单独记录 |
+| **擦除模式参数** | fbb_burntool | normal/all/none/maintenance | ✅ 已实现 |
+| **YMODEM 包大小** | fbb_burntool | 1024/2048/4096/8192 | ✅ 已实现（发送）；接收固定 1K |
+| **控制间隔** | fbb_burntool | Boot ROM control interval | ✅ `--burn-interval` 1–30 ms |
+| **复位策略** | 多工具 | 握手前 Auto/Always/Never，完成后可控 | ✅ 已实现 |
+| **WS63 Flash readback** | fbb_burntool/esptool | 有界读取与文件输出 | ✅ 已实现；完整文件 no-clobber 发布，非 HIL |
+| **不可逆写入门禁** | 安全要求 | OTP/eFuse 显式授权 | ✅ `--allow-irreversible` |
 
-### 12.2 中优先级 (P2)
+### 13.2 中优先级 (P2)
 
 | 功能 | 来源 | 说明 |
 |------|------|------|
@@ -606,14 +621,11 @@ connect_attempts = 7
 | **串口 Tab 补全** | hisiflash | 动态补全可用串口 |
 | **输出折叠** | esptool | 隐藏中间输出，只显示结果 |
 | **动态超时** | esptool | 根据数据大小计算超时 |
-| **擦除模式参数** | fbb_burntool | `-erasemode:<0\|1\|2>` 三级：normal/先全擦/不擦 |
-| **YMODEM 包大小配置** | fbb_burntool | `-packagesize:<n>`，支持 1024/2048/4096/8192 |
-| **打断间隔配置** | fbb_burntool | `-burninterval:<ms>` 适配不同硬件时序 |
 | **连接超时配置** | fbb_burntool | `-timeout:<ms>` 毫秒级连接等待 |
 | **TCP/IP 远程连接** | fbb_burntool | `-ipaddr/-ipport` 网络烧写 |
 | **USB DFU 模式** | fbb_burntool | `-dfu/-bs25dfu/-bs21dfu` USB 升级 |
 
-### 12.3 低优先级 (P3)
+### 13.3 低优先级 (P3)
 
 | 功能 | 来源 | 说明 |
 |------|------|------|
@@ -626,34 +638,34 @@ connect_attempts = 7
 | **JLink 调试器接入** | fbb_burntool | `-jlinkpath` 通过 JLink 烧写 |
 | **SLE 无线烧写** | fbb_burntool | `-sle/-address` 星闪无线协议 |
 | **eFuse CLI 读写** | fbb_burntool | `-readefuse/-startbit/-bitwidth` |
-| **Flash 导出** | fbb_burntool | `-export/-target/-addr/-size` 读出 Flash 内容 |
+| **跨 profile Flash 导出** | fbb_burntool | 当前 readback 仅开放 WS63；其他 profile 待协议/HIL 验证 |
 | **定时读取模式** | fbb_burntool | `-forceread:<ms>` 定时轮询串口 |
 
 ## 14. 人体工程学设计原则
 
 基于对比分析，hisiflash 应遵循以下设计原则：
 
-### 13.1 零配置开箱即用
+### 14.1 零配置开箱即用
 - 自动检测串口和芯片
 - 合理的默认值
 - USB VID/PID 自动识别海思设备
 
-### 13.2 渐进式复杂度
+### 14.2 渐进式复杂度
 - 简单命令立即可用: `hisiflash flash firmware.fwpkg`
 - 高级选项按需添加: `hisiflash flash -b 921600 -v firmware.fwpkg`
 - 配置文件持久化常用设置
 
-### 13.3 清晰的反馈
+### 14.3 清晰的反馈
 - 彩色进度条显示进度
 - 操作成功/失败有明确提示
 - 错误信息包含解决建议
 
-### 13.4 可脚本化
+### 14.4 可脚本化
 - 非交互模式支持 CI/CD
 - 环境变量覆盖所有关键参数
 - 退出码规范 (0=成功, 1=运行时错误, 2=用法错误, 3=配置错误, 130=Ctrl-C/中断)
 
-### 13.5 可调试
+### 14.5 可调试
 - 分级详细模式 (-v/-vv/-vvv)
 - 协议帧十六进制输出
 - 超时和重试可配置

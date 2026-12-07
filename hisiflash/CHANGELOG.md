@@ -8,9 +8,36 @@ and this crate follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ## [Unreleased]
 
 ### Added
-- During the SEBOOT handshake, the WS63 flasher now makes best-effort `AT+RST`
-  attempts at 115200 baud. Unsupported firmware and ordinary serial errors fall
-  back to the existing handshake/manual-reset flow.
+- Added data-driven `ChipProfile` records for WS63, WS53, HI21xx, HI3322,
+  HI3372, NB17/NB18, SOCMN2, SW21, and BS20/BS21/BS22/BS26/BS27A variants.
+  Profiles carry protocol, serial/readback/USB availability, validation status,
+  AT reset metadata, and recommended baud rates.
+- Added `FlashOptions` with four erase modes (`Normal`, `EraseAll`, `NoErase`,
+  `Maintenance`), 1024/2048/4096/8192-byte YMODEM send packets, a validated
+  1–30 ms control interval, and `Auto`/`Always`/`Never` pre-handshake reset
+  policies.
+- Added safe FWPKG command planning for ordinary flash, ROM, eMMC, factory,
+  NV, version, and OTP/eFuse partitions. OTP/eFuse programming is denied unless
+  `allow_irreversible` is explicitly enabled.
+- Added WS63 `UploadData (0xB4)` and a streaming YMODEM-1K receiver with CRC,
+  duplicate-block handling, retransmission, exact-length trimming, timeout,
+  cancellation, EOT, and final empty-block handling.
+- During the SEBOOT handshake, profiles with an AT reset command now make
+  best-effort attempts at the profile-specific baud. `Auto` falls back to the
+  handshake/manual-reset flow; `Always` fails when no safe command is configured.
+- Added typed `Error::CommandRejected { result, status }` so callers can
+  distinguish a CRC-valid device rejection from transport and framing failures.
+- Library FWPKG flashing now verifies the package header/table CRC by default
+  before LoaderBoot transfer. Explicit unchecked workflows can disable this
+  through `FlashOptions::verify_fwpkg_crc`; the CLI maps `--skip-verify` to it.
+
+### Changed
+- BS25 now fails fast as unavailable because it requires an unimplemented
+  TypeSix backend; it is no longer routed through the WS63 SEBOOT backend.
+- USB DFU availability is explicitly `Unavailable` for every current profile.
+- Capability availability and validation status are separate. WS63 is
+  `ProtocolTested`; other selectable shared-SEBOOT profiles are `Configured`.
+  Neither status claims hardware-in-the-loop validation.
 
 ### Fixed
 - Accept CRC-valid WS63 handshake acknowledgements whose device status byte is
@@ -29,6 +56,20 @@ and this crate follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   handshake and defer the target baud until LoaderBoot is running. Previously
   the device switched early while the host stayed at 115200, losing YMODEM's
   initial `C` request.
+
+### Compatibility
+- Breaking: `SebootFrame::download_flash_image` now accepts `FlashFormat`
+  instead of a boolean ROM flag, and `SebootFrame::download_nv` accepts `NvFlag`
+  instead of a boolean erase flag. This preserves all documented wire values,
+  including ROM (`2`), eMMC (`3`), and maintenance NV (`2`).
+- Breaking safety hardening: `ImageType` no longer implements the fail-open
+  `From<u32>` conversion. Use `ImageType::try_from`; values `0..=17` are mapped
+  explicitly and every other value is rejected.
+- Breaking safety hardening: `ChipFamily::from_name` now accepts only broad
+  family names. Resolve exact products such as `bs21` with `find_chip_profile`
+  so product-specific AT-reset metadata is not discarded.
+- Additive: `FlashFormat`, `NvFlag`, and `ImageType` are re-exported from both
+  `hisiflash::protocol` and the crate root.
 
 ## [0.4.0] - 2026-04-28
 

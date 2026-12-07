@@ -1,7 +1,9 @@
 //! YMODEM-1K file transfer protocol implementation.
 //!
 //! This module implements the YMODEM-1K protocol for file transfer,
-//! which is used by HiSilicon boot loaders for firmware transfer.
+//! which is used by HiSilicon boot loaders for firmware transfer. The sender
+//! can optionally use the boot loader's 2/4/8 KiB data-packet extensions; the
+//! streaming receiver intentionally remains YMODEM-1K compatible.
 //!
 //! ## Protocol Overview
 //!
@@ -24,6 +26,7 @@ use {
     },
     log::{debug, trace},
     std::{
+        collections::VecDeque,
         io::{Read, Write},
         time::{Duration, Instant},
     },
@@ -52,6 +55,10 @@ pub const SOH_BLOCK_SIZE: usize = 128;
 
 /// Block size for STX packets (YMODEM-1K).
 pub const STX_BLOCK_SIZE: usize = 1024;
+
+const DATA_2K: u8 = 0x0A;
+const DATA_4K: u8 = 0x0B;
+const DATA_8K: u8 = 0x0C;
 
 /// Grace period before treating a standalone 'C' as a retransmission request.
 ///
@@ -94,11 +101,458 @@ impl Default for YmodemConfig {
     }
 }
 
+/// Configuration for a YMODEM-1K receive session.
+#[derive(Debug, Clone)]
+pub struct YmodemReceiveConfig {
+    /// Maximum time to wait for one protocol packet after requesting it.
+    pub packet_timeout: Duration,
+    /// Maximum number of attempts for each protocol stage.
+    pub max_retries: u32,
+}
+
+impl Default for YmodemReceiveConfig {
+    fn default() -> Self {
+        Self {
+            packet_timeout: Duration::from_secs(1),
+            max_retries: 10,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReceivedBlock {
+    marker: u8,
+    sequence: u8,
+    data: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum ReceivedPacket {
+    Block(ReceivedBlock),
+    Eot,
+}
+
+/// Streaming YMODEM-1K receiver.
+///
+/// The receiver writes accepted payload bytes directly into a caller-provided
+/// [`Write`] implementation, so large flash reads do not need an equally large
+/// in-memory buffer. The requested byte count is authoritative: padding from
+/// the final 1 KiB block is validated but not written.
+pub struct YmodemReceiver<'a, P: Read + Write> {
+    port: &'a mut P,
+    config: YmodemReceiveConfig,
+    cancel: &'a CancelContext,
+    buffered_input: VecDeque<u8>,
+}
+
+impl<'a, P: Read + Write> YmodemReceiver<'a, P> {
+    /// Create a receiver with the default configuration.
+    pub fn new(port: &'a mut P, cancel: &'a CancelContext) -> Self {
+        Self::with_config(port, YmodemReceiveConfig::default(), cancel)
+    }
+
+    /// Create a receiver with an explicit configuration.
+    pub fn with_config(
+        port: &'a mut P,
+        config: YmodemReceiveConfig,
+        cancel: &'a CancelContext,
+    ) -> Self {
+        Self {
+            port,
+            config,
+            cancel,
+            buffered_input: VecDeque::new(),
+        }
+    }
+
+    /// Seed the receiver with bytes already read by the preceding SEBOOT stage.
+    #[must_use]
+    pub fn with_prefetched_input(mut self, input: Vec<u8>) -> Self {
+        self.buffered_input = input.into();
+        self
+    }
+
+    fn attempts(&self) -> u32 {
+        self.config
+            .max_retries
+            .max(1)
+    }
+
+    fn check_interrupted(&self) -> Result<()> {
+        self.cancel
+            .check()
+    }
+
+    fn send_control(&mut self, control: &[u8]) -> Result<()> {
+        self.check_interrupted()?;
+        self.port
+            .write_all(control)?;
+        self.port
+            .flush()?;
+        Ok(())
+    }
+
+    fn abort_best_effort(&mut self) {
+        let _ = self
+            .port
+            .write_all(&[control::CAN, control::CAN]);
+        let _ = self
+            .port
+            .flush();
+    }
+
+    fn read_byte_until(&mut self, deadline: Instant) -> Result<u8> {
+        loop {
+            self.check_interrupted()?;
+
+            if let Some(byte) = self
+                .buffered_input
+                .pop_front()
+            {
+                return Ok(byte);
+            }
+
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout("Timeout waiting for YMODEM packet".into()));
+            }
+
+            let mut buf = [0u8; 4096];
+            match self
+                .port
+                .read(&mut buf)
+            {
+                Ok(0) => {},
+                Ok(n) => {
+                    self.buffered_input
+                        .extend(&buf[..n]);
+                },
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {},
+                Err(err) => return Err(Error::Io(err)),
+            }
+        }
+    }
+
+    fn read_exact_until(&mut self, output: &mut [u8], deadline: Instant) -> Result<()> {
+        let mut offset = 0;
+        while offset < output.len() {
+            self.check_interrupted()?;
+
+            while offset < output.len() {
+                let Some(byte) = self
+                    .buffered_input
+                    .pop_front()
+                else {
+                    break;
+                };
+                output[offset] = byte;
+                offset += 1;
+            }
+            if offset == output.len() {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout(
+                    "Timeout while receiving a YMODEM packet".into(),
+                ));
+            }
+
+            match self
+                .port
+                .read(&mut output[offset..])
+            {
+                Ok(0) => {},
+                Ok(n) => offset += n,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {},
+                Err(err) => return Err(Error::Io(err)),
+            }
+        }
+        Ok(())
+    }
+
+    fn receive_packet(&mut self) -> Result<ReceivedPacket> {
+        let deadline = Instant::now()
+            + self
+                .config
+                .packet_timeout;
+
+        loop {
+            let marker = self.read_byte_until(deadline)?;
+            match marker {
+                control::SOH | control::STX => {
+                    let block_size = if marker == control::SOH {
+                        SOH_BLOCK_SIZE
+                    } else {
+                        STX_BLOCK_SIZE
+                    };
+                    let mut frame = vec![0u8; 2 + block_size + 2];
+                    self.read_exact_until(&mut frame, deadline)?;
+
+                    let sequence = frame[0];
+                    let sequence_inverse = frame[1];
+                    if sequence_inverse != !sequence {
+                        return Err(Error::Protocol(format!(
+                            "Invalid YMODEM sequence complement for block {sequence}"
+                        )));
+                    }
+
+                    let data_end = 2 + block_size;
+                    let expected = crc16_xmodem(&frame[2..data_end]);
+                    let actual = u16::from_be_bytes([frame[data_end], frame[data_end + 1]]);
+                    if expected != actual {
+                        return Err(Error::CrcMismatch { expected, actual });
+                    }
+
+                    return Ok(ReceivedPacket::Block(ReceivedBlock {
+                        marker,
+                        sequence,
+                        data: frame[2..data_end].to_vec(),
+                    }));
+                },
+                control::EOT => return Ok(ReceivedPacket::Eot),
+                control::CAN => {
+                    return Err(Error::Ymodem("Transfer cancelled by sender".into()));
+                },
+                byte => trace!("Ignoring non-YMODEM byte while receiving: {byte:02X}"),
+            }
+        }
+    }
+
+    fn is_retryable(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Timeout(_) | Error::CrcMismatch { .. } | Error::Protocol(_)
+        )
+    }
+
+    fn receive_header(&mut self) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 1..=self.attempts() {
+            self.send_control(&[control::C])?;
+            match self.receive_packet() {
+                Ok(ReceivedPacket::Block(block))
+                    if block.marker == control::SOH && block.sequence == 0 =>
+                {
+                    self.send_control(&[control::ACK, control::C])?;
+                    return Ok(());
+                },
+                Ok(packet) => {
+                    last_error = Some(format!("unexpected initial packet: {packet:?}"));
+                },
+                Err(error) if Self::is_retryable(&error) => {
+                    last_error = Some(error.to_string());
+                },
+                Err(error) => return Err(error),
+            }
+            debug!("Retrying YMODEM receive header (attempt {attempt})");
+        }
+
+        Err(Error::Ymodem(format!(
+            "Failed to receive YMODEM header after {} attempts{}",
+            self.attempts(),
+            last_error
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default()
+        )))
+    }
+
+    fn receive_data_block(&mut self, expected_sequence: u8) -> Result<ReceivedBlock> {
+        let mut last_error = None;
+        for attempt in 1..=self.attempts() {
+            match self.receive_packet() {
+                Ok(ReceivedPacket::Block(block))
+                    if block.marker == control::STX && block.sequence == expected_sequence =>
+                {
+                    return Ok(block);
+                },
+                Ok(ReceivedPacket::Block(block))
+                    if block.marker == control::STX
+                        && block.sequence == expected_sequence.wrapping_sub(1) =>
+                {
+                    // The sender did not observe our previous ACK. ACK the
+                    // duplicate again, but never write its payload twice.
+                    self.send_control(&[control::ACK])?;
+                    last_error = Some(format!("duplicate YMODEM block {}", block.sequence));
+                    continue;
+                },
+                Ok(ReceivedPacket::Eot) => {
+                    return Err(Error::Ymodem(format!(
+                        "Received EOT before block {expected_sequence}"
+                    )));
+                },
+                Ok(packet) => {
+                    last_error = Some(format!(
+                        "unexpected packet while waiting for block {expected_sequence}: {packet:?}"
+                    ));
+                },
+                Err(error) if Self::is_retryable(&error) => {
+                    last_error = Some(error.to_string());
+                },
+                Err(error) => return Err(error),
+            }
+
+            self.send_control(&[control::C])?;
+            debug!("Requesting YMODEM block {expected_sequence} again (attempt {attempt})");
+        }
+
+        Err(Error::Ymodem(format!(
+            "Failed to receive YMODEM block {expected_sequence} after {} attempts{}",
+            self.attempts(),
+            last_error
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default()
+        )))
+    }
+
+    fn receive_eot(&mut self, final_sequence: u8) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 1..=self.attempts() {
+            match self.receive_packet() {
+                Ok(ReceivedPacket::Eot) => {
+                    self.send_control(&[control::ACK, control::C])?;
+                    return Ok(());
+                },
+                Ok(ReceivedPacket::Block(block))
+                    if block.marker == control::STX && block.sequence == final_sequence =>
+                {
+                    // A lost ACK can make the sender repeat the final data block.
+                    self.send_control(&[control::ACK])?;
+                    last_error = Some(format!("duplicate final YMODEM block {}", block.sequence));
+                    continue;
+                },
+                Ok(packet) => {
+                    last_error = Some(format!("unexpected packet before EOT: {packet:?}"));
+                },
+                Err(error) if Self::is_retryable(&error) => {
+                    last_error = Some(error.to_string());
+                },
+                Err(error) => return Err(error),
+            }
+
+            self.send_control(&[control::C])?;
+            debug!("Waiting for YMODEM EOT again (attempt {attempt})");
+        }
+
+        Err(Error::Ymodem(format!(
+            "Failed to receive YMODEM EOT after {} attempts{}",
+            self.attempts(),
+            last_error
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default()
+        )))
+    }
+
+    fn receive_finish(&mut self) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 1..=self.attempts() {
+            match self.receive_packet() {
+                Ok(ReceivedPacket::Block(block))
+                    if block.marker == control::SOH && block.sequence == 0 =>
+                {
+                    self.send_control(&[control::ACK])?;
+                    return Ok(());
+                },
+                Ok(ReceivedPacket::Eot) => {
+                    // ACK a repeated EOT and renew the request for the final
+                    // empty block 0.
+                    self.send_control(&[control::ACK, control::C])?;
+                    last_error = Some("duplicate EOT".into());
+                    continue;
+                },
+                Ok(packet) => {
+                    last_error = Some(format!("unexpected finish packet: {packet:?}"));
+                },
+                Err(error) if Self::is_retryable(&error) => {
+                    last_error = Some(error.to_string());
+                },
+                Err(error) => return Err(error),
+            }
+
+            self.send_control(&[control::C])?;
+            debug!("Requesting YMODEM finish block again (attempt {attempt})");
+        }
+
+        Err(Error::Ymodem(format!(
+            "Failed to receive YMODEM finish block after {} attempts{}",
+            self.attempts(),
+            last_error
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default()
+        )))
+    }
+
+    fn receive_inner<W, F>(
+        &mut self,
+        expected_size: usize,
+        output: &mut W,
+        mut progress: F,
+    ) -> Result<()>
+    where
+        W: Write + ?Sized,
+        F: FnMut(usize, usize),
+    {
+        self.receive_header()?;
+
+        let mut received = 0usize;
+        let mut expected_sequence = 1u8;
+        while received < expected_size {
+            self.check_interrupted()?;
+            let block = self.receive_data_block(expected_sequence)?;
+            let write_size = (expected_size - received).min(
+                block
+                    .data
+                    .len(),
+            );
+            output.write_all(&block.data[..write_size])?;
+            self.send_control(&[control::ACK])?;
+
+            received += write_size;
+            progress(received, expected_size);
+            expected_sequence = expected_sequence.wrapping_add(1);
+        }
+
+        self.receive_eot(expected_sequence.wrapping_sub(1))?;
+        self.receive_finish()?;
+        Ok(())
+    }
+
+    /// Receive exactly `expected_size` payload bytes into `output`.
+    ///
+    /// On cancellation or an unrecoverable protocol error, the receiver sends
+    /// two `CAN` bytes on a best-effort basis and returns the original error.
+    pub fn receive<W, F>(&mut self, expected_size: usize, output: &mut W, progress: F) -> Result<()>
+    where
+        W: Write + ?Sized,
+        F: FnMut(usize, usize),
+    {
+        if expected_size == 0 {
+            return Err(Error::Ymodem(
+                "YMODEM receive size must be greater than zero".into(),
+            ));
+        }
+
+        let result = self.receive_inner(expected_size, output, progress);
+        if result.is_err() {
+            self.abort_best_effort();
+        }
+        result
+    }
+}
+
 /// YMODEM transfer handler.
 pub struct YmodemTransfer<'a, P: Read + Write> {
     port: &'a mut P,
     config: YmodemConfig,
     cancel: &'a CancelContext,
+    packet_size: usize,
     prefetched_input: Vec<u8>,
     trailing_data: Vec<u8>,
 }
@@ -129,6 +583,7 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
             port,
             config: YmodemConfig::default(),
             cancel,
+            packet_size: STX_BLOCK_SIZE,
             prefetched_input: Vec::new(),
             trailing_data: Vec::new(),
         }
@@ -140,9 +595,20 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
             port,
             config,
             cancel,
+            packet_size: STX_BLOCK_SIZE,
             prefetched_input: Vec::new(),
             trailing_data: Vec::new(),
         }
+    }
+
+    /// Configure the data packet size used by this transfer.
+    ///
+    /// Supported packet sizes are 1024, 2048, 4096, and 8192 bytes. File
+    /// information and finish blocks always remain 128-byte SOH packets.
+    pub fn with_packet_size(mut self, packet_size: usize) -> Result<Self> {
+        Self::data_marker(packet_size)?;
+        self.packet_size = packet_size;
+        Ok(self)
     }
 
     /// Seed the transfer with bytes that were already read by a previous stage.
@@ -215,10 +681,10 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
         while start.elapsed() < timeout {
             self.check_interrupted()?;
 
-            if let (Some(grace), Some(first_seen_at)) = (retry_request_grace, retry_seen_at) {
-                if first_seen_at.elapsed() >= grace {
-                    return Ok(ControlResponse::RetryRequested);
-                }
+            if let (Some(grace), Some(first_seen_at)) = (retry_request_grace, retry_seen_at)
+                && first_seen_at.elapsed() >= grace
+            {
+                return Ok(ControlResponse::RetryRequested);
             }
 
             match self.read_input(&mut buf) {
@@ -235,19 +701,18 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
                     if chunk.contains(&control::CAN) {
                         return Ok(ControlResponse::Cancel);
                     }
-                    if let Some(grace) = retry_request_grace {
-                        if chunk
+                    if let Some(grace) = retry_request_grace
+                        && chunk
                             .iter()
                             .all(|&byte| byte == control::C)
-                        {
-                            if grace.is_zero() {
-                                return Ok(ControlResponse::RetryRequested);
-                            }
-
-                            saw_retry_request = true;
-                            retry_seen_at.get_or_insert_with(Instant::now);
-                            continue;
+                    {
+                        if grace.is_zero() {
+                            return Ok(ControlResponse::RetryRequested);
                         }
+
+                        saw_retry_request = true;
+                        retry_seen_at.get_or_insert_with(Instant::now);
+                        continue;
                     }
 
                     trace!("Ignoring non-control YMODEM response bytes: {chunk:02X?}");
@@ -306,15 +771,7 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
         Err(Error::Timeout("Timeout waiting for 'C'".into()))
     }
 
-    /// Build a YMODEM block.
-    fn build_block(seq: u8, data: &[u8], use_stx: bool) -> Vec<u8> {
-        let block_size = if use_stx {
-            STX_BLOCK_SIZE
-        } else {
-            SOH_BLOCK_SIZE
-        };
-        let header = if use_stx { control::STX } else { control::SOH };
-
+    fn build_sized_block(seq: u8, data: &[u8], header: u8, block_size: usize) -> Vec<u8> {
         let mut block = Vec::with_capacity(3 + block_size + 2);
 
         // Header
@@ -336,6 +793,32 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
         block.push((crc & 0xFF) as u8);
 
         block
+    }
+
+    /// Build a standard YMODEM block.
+    fn build_block(seq: u8, data: &[u8], use_stx: bool) -> Vec<u8> {
+        if use_stx {
+            Self::build_sized_block(seq, data, control::STX, STX_BLOCK_SIZE)
+        } else {
+            Self::build_sized_block(seq, data, control::SOH, SOH_BLOCK_SIZE)
+        }
+    }
+
+    fn data_marker(packet_size: usize) -> Result<u8> {
+        match packet_size {
+            STX_BLOCK_SIZE => Ok(control::STX),
+            2048 => Ok(DATA_2K),
+            4096 => Ok(DATA_4K),
+            8192 => Ok(DATA_8K),
+            _ => Err(Error::Config(format!(
+                "Unsupported YMODEM packet size {packet_size}; expected 1024, 2048, 4096, or 8192 bytes"
+            ))),
+        }
+    }
+
+    fn build_data_block(seq: u8, data: &[u8], packet_size: usize) -> Result<Vec<u8>> {
+        let marker = Self::data_marker(packet_size)?;
+        Ok(Self::build_sized_block(seq, data, marker, packet_size))
     }
 
     /// Send a block and wait for ACK.
@@ -449,13 +932,11 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
                 if self
                     .config
                     .finish_without_c
+                    && let Some(ack_time) = ack_seen_at
+                    && ack_time.elapsed() >= Duration::from_millis(300)
                 {
-                    if let Some(ack_time) = ack_seen_at {
-                        if ack_time.elapsed() >= Duration::from_millis(300) {
-                            debug!("EOT ACKed without trailing 'C'");
-                            return Ok(EotOutcome::Complete);
-                        }
-                    }
+                    debug!("EOT ACKed without trailing 'C'");
+                    return Ok(EotOutcome::Complete);
                 }
 
                 let now = Instant::now();
@@ -649,10 +1130,12 @@ impl<'a, P: Read + Write> YmodemTransfer<'a, P> {
         while offset < total {
             self.check_interrupted()?;
 
-            let chunk_end = (offset + STX_BLOCK_SIZE).min(total);
+            let chunk_end = offset
+                .saturating_add(self.packet_size)
+                .min(total);
             let chunk = &data[offset..chunk_end];
 
-            let block = Self::build_block(seq, chunk, true);
+            let block = Self::build_data_block(seq, chunk, self.packet_size)?;
             self.send_block(&block)
                 .map_err(|err| {
                     Self::add_transfer_context(
@@ -795,6 +1278,18 @@ mod tests {
                 .extend_from_slice(buf);
             Ok(buf.len())
         }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("output failed"))
+        }
+
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
@@ -958,6 +1453,136 @@ mod tests {
             progress_calls, num_blocks,
             "Progress should be called once per block"
         );
+    }
+
+    fn assert_sender_packet_mode(packet_size: usize, marker: u8, explicit: bool) {
+        let response = [
+            control::C,
+            control::ACK,
+            control::ACK,
+            control::ACK,
+            control::ACK,
+            control::C,
+            control::ACK,
+        ];
+        let mut port = MockSerial::new(&response);
+        let cancel = crate::CancelContext::none();
+        let sender = YmodemTransfer::new(&mut port, &cancel);
+        let mut sender = if explicit {
+            sender
+                .with_packet_size(packet_size)
+                .expect("packet size should be supported")
+        } else {
+            sender
+        };
+        let payload = (0..=packet_size)
+            .map(|index| u8::try_from(index % 251).expect("value is bounded below 251"))
+            .collect::<Vec<_>>();
+        let mut progress = Vec::new();
+
+        sender
+            .transfer("packet-mode.bin", &payload, |current, total| {
+                progress.push((current, total));
+            })
+            .expect("configured transfer should succeed");
+        drop(sender);
+
+        let block0_size = 3 + SOH_BLOCK_SIZE + 2;
+        let data_frame_size = 3 + packet_size + 2;
+        let first = &port.write_buf[block0_size..block0_size + data_frame_size];
+        let second =
+            &port.write_buf[block0_size + data_frame_size..block0_size + 2 * data_frame_size];
+        let eot_offset = block0_size + 2 * data_frame_size;
+        let finish_offset = eot_offset + 1;
+
+        assert_eq!(port.write_buf[0], control::SOH);
+        assert_eq!(&first[..3], &[marker, 1, 0xFE]);
+        assert_eq!(&second[..3], &[marker, 2, 0xFD]);
+        assert_eq!(&first[3..3 + packet_size], &payload[..packet_size]);
+        assert_eq!(second[3], payload[packet_size]);
+        assert!(
+            second[4..3 + packet_size]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        let first_crc = crc16_xmodem(&first[3..3 + packet_size]);
+        let second_crc = crc16_xmodem(&second[3..3 + packet_size]);
+        assert_eq!(&first[data_frame_size - 2..], &first_crc.to_be_bytes());
+        assert_eq!(&second[data_frame_size - 2..], &second_crc.to_be_bytes());
+        assert_eq!(port.write_buf[eot_offset], control::EOT);
+        assert_eq!(port.write_buf[finish_offset], control::SOH);
+        assert_eq!(
+            port.write_buf
+                .len(),
+            finish_offset + 3 + SOH_BLOCK_SIZE + 2
+        );
+        assert_eq!(
+            progress,
+            vec![
+                (packet_size, packet_size + 1),
+                (packet_size + 1, packet_size + 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn sender_defaults_to_1k_data_frames() {
+        assert_sender_packet_mode(STX_BLOCK_SIZE, control::STX, false);
+    }
+
+    #[test]
+    fn sender_uses_2k_data_frames_when_configured() {
+        assert_sender_packet_mode(2048, DATA_2K, true);
+    }
+
+    #[test]
+    fn sender_uses_4k_data_frames_when_configured() {
+        assert_sender_packet_mode(4096, DATA_4K, true);
+    }
+
+    #[test]
+    fn sender_uses_8k_data_frames_when_configured() {
+        assert_sender_packet_mode(8192, DATA_8K, true);
+    }
+
+    #[test]
+    fn sender_packet_size_builder_accepts_only_supported_sizes() {
+        for packet_size in [STX_BLOCK_SIZE, 2048, 4096, 8192] {
+            let mut port = MockSerial::new(&[]);
+            let cancel = crate::CancelContext::none();
+            assert!(
+                YmodemTransfer::new(&mut port, &cancel)
+                    .with_packet_size(packet_size)
+                    .is_ok(),
+                "{packet_size} should be accepted"
+            );
+        }
+
+        for packet_size in [
+            0,
+            1,
+            1023,
+            1025,
+            2047,
+            2049,
+            4095,
+            4097,
+            8191,
+            8193,
+            usize::MAX,
+        ] {
+            let mut port = MockSerial::new(&[]);
+            let cancel = crate::CancelContext::none();
+            let result = YmodemTransfer::new(&mut port, &cancel).with_packet_size(packet_size);
+            assert!(
+                matches!(result, Err(Error::Config(_))),
+                "{packet_size} should be rejected"
+            );
+            assert!(
+                port.write_buf
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -1134,6 +1759,417 @@ mod tests {
             port.write_buf
                 .is_empty(),
             "Interrupted transfer should not write any YMODEM data"
+        );
+    }
+
+    #[test]
+    fn receiver_remains_fixed_to_1k_data_frames() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x001\x00", false);
+        let extended_data = YmodemTransfer::<MockSerial>::build_data_block(1, &[0x5A], 2048)
+            .expect("2 KiB sender frame should build");
+        let mut input = Vec::new();
+        input.extend_from_slice(&header);
+        input.extend_from_slice(&extended_data);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let config = YmodemReceiveConfig {
+            packet_timeout: Duration::from_millis(1),
+            max_retries: 1,
+        };
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::with_config(&mut port, config, &cancel);
+        let mut output = Vec::new();
+
+        let result = receiver.receive(1, &mut output, |_, _| {});
+
+        assert!(matches!(result, Err(Error::Ymodem(_))));
+        assert!(output.is_empty());
+        assert!(
+            port.write_buf
+                .ends_with(&[control::CAN, control::CAN])
+        );
+    }
+
+    #[test]
+    fn receiver_streams_requested_bytes_and_trims_last_block() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x004\x00", false);
+        let payload = [0xDE, 0xAD, 0xBE, 0xEF];
+        let data = YmodemTransfer::<MockSerial>::build_block(1, &payload, true);
+        let finish = YmodemTransfer::<MockSerial>::build_block(0, &[], false);
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&header);
+        input.extend_from_slice(&data);
+        input.push(control::EOT);
+        input.extend_from_slice(&finish);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+        let mut progress = Vec::new();
+
+        receiver
+            .receive(payload.len(), &mut output, |current, total| {
+                progress.push((current, total));
+            })
+            .expect("valid upload should be received");
+
+        assert_eq!(output, payload);
+        assert_eq!(progress, [(payload.len(), payload.len())]);
+        assert_eq!(
+            port.write_buf,
+            [
+                control::C,
+                control::ACK,
+                control::C,
+                control::ACK,
+                control::ACK,
+                control::C,
+                control::ACK,
+            ]
+        );
+    }
+
+    #[test]
+    fn receiver_requests_retransmission_after_bad_crc() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x003\x00", false);
+        let payload = [0x11, 0x22, 0x33];
+        let good_data = YmodemTransfer::<MockSerial>::build_block(1, &payload, true);
+        let mut bad_data = good_data.clone();
+        let last = bad_data
+            .len()
+            .checked_sub(1)
+            .unwrap();
+        bad_data[last] ^= 0xFF;
+        let finish = YmodemTransfer::<MockSerial>::build_block(0, &[], false);
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&header);
+        input.extend_from_slice(&bad_data);
+        input.extend_from_slice(&good_data);
+        input.push(control::EOT);
+        input.extend_from_slice(&finish);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+
+        receiver
+            .receive(payload.len(), &mut output, |_, _| {})
+            .expect("CRC failure should request and accept a retransmission");
+
+        assert_eq!(output, payload);
+        assert_eq!(
+            port.write_buf,
+            [
+                control::C,
+                control::ACK,
+                control::C,
+                control::C,
+                control::ACK,
+                control::ACK,
+                control::C,
+                control::ACK,
+            ]
+        );
+    }
+
+    #[test]
+    fn receiver_acks_duplicate_block_without_writing_it_twice() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x001025\x00", false);
+        let first_payload = vec![0xA5; STX_BLOCK_SIZE];
+        let first = YmodemTransfer::<MockSerial>::build_block(1, &first_payload, true);
+        let second = YmodemTransfer::<MockSerial>::build_block(2, &[0x5A], true);
+        let finish = YmodemTransfer::<MockSerial>::build_block(0, &[], false);
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&header);
+        input.extend_from_slice(&first);
+        input.extend_from_slice(&first);
+        input.extend_from_slice(&second);
+        input.push(control::EOT);
+        input.extend_from_slice(&finish);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+        let mut progress = Vec::new();
+
+        receiver
+            .receive(STX_BLOCK_SIZE + 1, &mut output, |current, total| {
+                progress.push((current, total));
+            })
+            .expect("a duplicate block should be harmless");
+
+        assert_eq!(output.len(), STX_BLOCK_SIZE + 1);
+        assert_eq!(&output[..STX_BLOCK_SIZE], first_payload);
+        assert_eq!(output[STX_BLOCK_SIZE], 0x5A);
+        assert_eq!(
+            progress,
+            [
+                (STX_BLOCK_SIZE, STX_BLOCK_SIZE + 1),
+                (STX_BLOCK_SIZE + 1, STX_BLOCK_SIZE + 1),
+            ]
+        );
+        assert_eq!(
+            port.write_buf,
+            [
+                control::C,
+                control::ACK,
+                control::C,
+                control::ACK,
+                control::ACK,
+                control::ACK,
+                control::ACK,
+                control::C,
+                control::ACK,
+            ]
+        );
+    }
+
+    #[test]
+    fn receiver_aborts_wire_session_when_cancelled() {
+        let mut port = MockSerial::new(&[]);
+        let cancel = crate::CancelContext::new(|| true);
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+
+        let result = receiver.receive(1, &mut output, |_, _| {});
+
+        assert!(matches!(
+            result,
+            Err(Error::Io(ref error)) if error.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert!(output.is_empty());
+        assert_eq!(port.write_buf, [control::CAN, control::CAN]);
+    }
+
+    #[test]
+    fn receiver_retries_timed_out_header_then_aborts() {
+        let mut port = MockSerial::new(&[]);
+        let cancel = crate::CancelContext::none();
+        let config = YmodemReceiveConfig {
+            packet_timeout: Duration::from_millis(1),
+            max_retries: 2,
+        };
+        let mut receiver = YmodemReceiver::with_config(&mut port, config, &cancel);
+        let mut output = Vec::new();
+
+        let result = receiver.receive(1, &mut output, |_, _| {});
+
+        assert!(matches!(result, Err(Error::Ymodem(_))));
+        assert!(output.is_empty());
+        assert_eq!(
+            port.write_buf,
+            [control::C, control::C, control::CAN, control::CAN]
+        );
+    }
+
+    #[test]
+    fn receiver_rejects_eot_before_requested_size_is_received() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x001\x00", false);
+        let mut input = header;
+        input.push(control::EOT);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+
+        let result = receiver.receive(1, &mut output, |_, _| {});
+
+        assert!(matches!(result, Err(Error::Ymodem(_))));
+        assert!(output.is_empty());
+        assert_eq!(
+            port.write_buf,
+            [
+                control::C,
+                control::ACK,
+                control::C,
+                control::CAN,
+                control::CAN,
+            ]
+        );
+    }
+
+    #[test]
+    fn receiver_requires_final_empty_block() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x001\x00", false);
+        let data = YmodemTransfer::<MockSerial>::build_block(1, &[0x7E], true);
+        let mut input = Vec::new();
+        input.extend_from_slice(&header);
+        input.extend_from_slice(&data);
+        input.push(control::EOT);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let config = YmodemReceiveConfig {
+            packet_timeout: Duration::from_millis(1),
+            max_retries: 1,
+        };
+        let mut receiver = YmodemReceiver::with_config(&mut port, config, &cancel);
+        let mut output = Vec::new();
+
+        let result = receiver.receive(1, &mut output, |_, _| {});
+
+        assert!(matches!(result, Err(Error::Ymodem(_))));
+        assert_eq!(output, [0x7E]);
+        assert_eq!(
+            port.write_buf,
+            [
+                control::C,
+                control::ACK,
+                control::C,
+                control::ACK,
+                control::ACK,
+                control::C,
+                control::C,
+                control::CAN,
+                control::CAN,
+            ]
+        );
+    }
+
+    #[test]
+    fn receiver_preserves_prefetched_bytes_across_single_byte_reads() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x002\x00", false);
+        let data = YmodemTransfer::<MockSerial>::build_block(1, &[0xCA, 0xFE], true);
+        let finish = YmodemTransfer::<MockSerial>::build_block(0, &[], false);
+
+        let split = 7;
+        let prefetched = header[..split].to_vec();
+        let mut remaining = header[split..].to_vec();
+        remaining.extend_from_slice(&data);
+        remaining.push(control::EOT);
+        remaining.extend_from_slice(&finish);
+
+        let mut port = MockSerial::new(&remaining);
+        let cancel = crate::CancelContext::none();
+        let mut receiver =
+            YmodemReceiver::new(&mut port, &cancel).with_prefetched_input(prefetched);
+        let mut output = Vec::new();
+
+        receiver
+            .receive(2, &mut output, |_, _| {})
+            .expect("prefetched and fragmented input should form one session");
+
+        assert_eq!(output, [0xCA, 0xFE]);
+    }
+
+    #[test]
+    fn receiver_wraps_block_sequence_after_255() {
+        const BLOCK_COUNT: usize = 256;
+        let total = BLOCK_COUNT * STX_BLOCK_SIZE;
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x00262144\x00", false);
+        let finish = YmodemTransfer::<MockSerial>::build_block(0, &[], false);
+
+        let mut input = header;
+        for index in 0..BLOCK_COUNT {
+            let sequence = u8::try_from(index)
+                .expect("block index is bounded to one byte")
+                .wrapping_add(1);
+            let payload = vec![sequence; STX_BLOCK_SIZE];
+            let block = YmodemTransfer::<MockSerial>::build_block(sequence, &payload, true);
+            input.extend_from_slice(&block);
+        }
+        input.push(control::EOT);
+        input.extend_from_slice(&finish);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+
+        receiver
+            .receive(total, &mut output, |_, _| {})
+            .expect("block sequence 255 must wrap to zero");
+
+        assert_eq!(output.len(), total);
+        assert_eq!(output[0], 1);
+        assert_eq!(output[254 * STX_BLOCK_SIZE], 255);
+        assert_eq!(output[255 * STX_BLOCK_SIZE], 0);
+    }
+
+    #[test]
+    fn receiver_retries_header_with_bad_crc() {
+        let good_header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x001\x00", false);
+        let mut bad_header = good_header.clone();
+        let last = bad_header
+            .len()
+            .checked_sub(1)
+            .unwrap();
+        bad_header[last] ^= 0x01;
+        let data = YmodemTransfer::<MockSerial>::build_block(1, &[0x42], true);
+        let finish = YmodemTransfer::<MockSerial>::build_block(0, &[], false);
+
+        let mut input = bad_header;
+        input.extend_from_slice(&good_header);
+        input.extend_from_slice(&data);
+        input.push(control::EOT);
+        input.extend_from_slice(&finish);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+
+        receiver
+            .receive(1, &mut output, |_, _| {})
+            .expect("a bad header CRC should trigger another C request");
+
+        assert_eq!(output, [0x42]);
+        assert_eq!(
+            port.write_buf[..2],
+            [control::C, control::C],
+            "receiver must request the header again"
+        );
+    }
+
+    #[test]
+    fn receiver_propagates_output_error_and_aborts_sender() {
+        let header = YmodemTransfer::<MockSerial>::build_block(0, b"dump.bin\x001\x00", false);
+        let data = YmodemTransfer::<MockSerial>::build_block(1, &[0x42], true);
+        let mut input = header;
+        input.extend_from_slice(&data);
+
+        let mut port = MockSerial::with_chunks([input]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = FailingWriter;
+        let mut progress_called = false;
+
+        let result = receiver.receive(1, &mut output, |_, _| progress_called = true);
+
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert!(!progress_called);
+        assert_eq!(
+            port.write_buf,
+            [
+                control::C,
+                control::ACK,
+                control::C,
+                control::CAN,
+                control::CAN,
+            ]
+        );
+    }
+
+    #[test]
+    fn receiver_rejects_zero_length_without_starting_session() {
+        let mut port = MockSerial::new(&[]);
+        let cancel = crate::CancelContext::none();
+        let mut receiver = YmodemReceiver::new(&mut port, &cancel);
+        let mut output = Vec::new();
+
+        let result = receiver.receive(0, &mut output, |_, _| {});
+
+        assert!(matches!(result, Err(Error::Ymodem(_))));
+        assert!(
+            port.write_buf
+                .is_empty()
         );
     }
 }

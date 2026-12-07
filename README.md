@@ -11,12 +11,13 @@
 ### 核心功能
 - 🚀 **高性能**：原生 Rust 实现，启动快速
 - 🔧 **跨平台**：支持 Linux、macOS、Windows
-- 📦 **FWPKG 支持**：完整支持 HiSilicon FWPKG 固件包格式
-- 🔄 **SEBOOT 协议**：兼容官方 fbb_burntool 协议
+- 📦 **FWPKG 支持**：解析、CRC 校验，并将已知分区类型映射到明确的 SEBOOT 命令
+- 🔄 **SEBOOT/YMODEM**：支持下载、WS63 有界读取，以及 1/2/4/8 KiB 发送包
+- 🛡️ **安全默认值**：OTP/eFuse 写入需显式授权；读取只发布完整文件且不覆盖已有文件
 - 🛠️ **库 + CLI**：既可作为库使用，也可作为命令行工具
 
 ### 智能检测
-- 🔌 **USB VID/PID 自动检测**：支持 CH340/CP210x/FTDI/PL2303/HiSilicon 原生 USB
+- 🔌 **USB 串口 VID/PID 自动检测**：识别 CH340/CP210x/FTDI/PL2303/HiSilicon 串口端点；这不代表支持 USB DFU
 - 🎯 **交互式串口选择**：多串口时自动提示选择，已知设备高亮显示
 - 💾 **串口记忆功能**：可保存常用串口到配置文件
 
@@ -41,13 +42,14 @@
 
 ## 支持的芯片
 
-| 芯片 | 状态 | 说明 |
-|------|------|------|
-| WS63 | ✅ 完整支持 | WiFi + BLE +SLE 芯片 |
-| BS2X | ⚠️ 实验性串口支持 | BS21 等 BLE + SLE 芯片（共享 SEBOOT/YMODEM 串口流程） |
-| BS25 | ⚠️ 实验性串口支持 | BLE + SLE 增强版（共享 SEBOOT/YMODEM 串口流程） |
+| Profile | 串口后端 | 验证级别 | 串口读取 | USB DFU | 说明 |
+|---|---|---|---|---|---|
+| `ws63` | 可用：WS63 SEBOOT | `ProtocolTested` | 可用 | 不可用 | 已有主机侧协议自动化测试，尚未声明 HIL 通过 |
+| `ws53`, `hi2113`, `hi2131`, `hi2131c`, `hi3322`/`3322`, `hi3372`, `nb17`, `nb17e`, `nb18`, `socmn2`, `sw21` | 可用：共享 WS63 SEBOOT | `Configured` | 不可用 | 不可用 | 已配置 profile，需逐型号硬件验证 |
+| `bs20`, `bs20c`, `bs20h`, `bs2x`, `bs21`, `bs21a`, `bs21e`, `bs22`, `bs26`, `bs27a` | 可用：共享 WS63 SEBOOT | `Configured` | 不可用 | 不可用 | 已配置 profile，需逐型号硬件验证；默认传输波特率 460800 |
+| `bs25` | **不可用：需要 TypeSix** | `Configured` | 不可用 | 不可用 | CLI 可识别该名称，但会在打开串口前明确报错 |
 
-WS63、BS2X 和 BS25 当前共享同一套 SEBOOT/YMODEM 串口烧录实现。BS2X/BS25 仍标记为实验性支持，后续会继续补齐专用差异和更完整的验证矩阵。
+这里的 `ProtocolTested` 仅表示主机侧协议自动化测试通过，**不等于真实芯片硬件在环（HIL）验证**。`Configured` 仅表示 profile 参数已经登记。所有 profile 的 USB DFU 后端当前均不可用；USB 转串口设备识别与 USB DFU 是两种不同能力。
 
 ## 安装
 
@@ -149,12 +151,16 @@ hisiflash flash -p /dev/ttyUSB0 -b 921600 firmware.fwpkg
 ### 指定芯片类型
 
 ```bash
-# WS63 芯片（默认）
+# WS63 芯片
 hisiflash -c ws63 flash firmware.fwpkg
 
-# BS2X 系列芯片
-hisiflash -c bs2x flash firmware.fwpkg
+# 具体产品 profile；这些 profile 当前仍需逐型号硬件验证
+hisiflash -c ws53 flash firmware.fwpkg
+hisiflash -c hi3322 flash firmware.fwpkg  # 也接受别名 3322
+hisiflash -c bs21e flash firmware.fwpkg
 ```
+
+未指定 `--chip` 时，CLI 先尝试从固件路径中的 profile 名称推断；推断失败时，交互终端会提示选择，非交互模式则报错。`bs25` 虽可被识别，但当前会明确报告 TypeSix 后端未实现。
 
 ### 只烧录指定分区
 
@@ -173,8 +179,8 @@ hisiflash info firmware.fwpkg
 ```bash
 hisiflash write -p /dev/ttyUSB0 \
     --loaderboot loaderboot.bin \
-    -B app.bin:0x00800000 \
-    -B nv.bin:0x003F0000
+    --bin app.bin:0x00800000 \
+    --bin nv.bin:0x003F0000
 ```
 
 ### 擦除全部 Flash
@@ -182,6 +188,38 @@ hisiflash write -p /dev/ttyUSB0 \
 ```bash
 hisiflash erase -p /dev/ttyUSB0 --all
 ```
+
+### 读取 WS63 Flash 区间
+
+```bash
+hisiflash -c ws63 read firmware.fwpkg \
+    --address 0x00800000 \
+    --size 0x10000 \
+    --output app-backup.bin
+
+# app-only FWPKG 需要额外提供 LoaderBoot
+hisiflash -c ws63 read app-only.fwpkg \
+    --loaderboot loaderboot.bin \
+    --address 0x00800000 --size 65536 --output app-backup.bin
+```
+
+`read` 当前只对 `ws63` profile 开放。`--size` 必须大于 0，地址区间不能溢出 32 位地址空间。`--loaderboot` 仅用于不含 LoaderBoot 的 app-only FWPKG；包内已有 LoaderBoot 时再传该参数会直接报错。数据先写入输出目录中的临时文件，成功并 `sync_all` 后再次检查取消，再使用 no-clobber 方式发布；`persist_noclobber` 成功是输出提交点。提交点前失败或取消不会发布结果，提交点后只会留下完整文件，已有目标始终不会被覆盖。读取成功后默认不复位，可显式传入 `--reset`。
+
+### 烧录控制与安全选项
+
+`flash`、`write` 和 `write-program` 共享以下选项：
+
+| 选项 | 默认值 | 说明 |
+|---|---:|---|
+| `--erase-mode <normal\|all\|none\|maintenance>` | `normal` | `normal` 按分区擦除；`all` 首次全片擦除后不再逐分区擦除；`none` 不擦除；`maintenance` 对 NV 使用维护标志 |
+| `--packet-size <1024\|2048\|4096\|8192>` | `1024` | 非 LoaderBoot 分区的 YMODEM 发送包大小；LoaderBoot 和接收方向仍使用 1 KiB 数据包 |
+| `--burn-interval <1..30>` | `10` ms | Boot ROM 握手/控制间隔 |
+| `--before-reset` | profile 默认 | 强制使用 profile 的 AT 复位；profile 未配置安全命令时失败 |
+| `--no-before-reset` | profile 默认 | 禁用握手前 AT 复位 |
+| `--no-reset` | 关闭 | 烧录/写入成功后不发送 SEBOOT reset |
+| `--allow-irreversible` | 关闭 | 允许 FWPKG 中不可逆的 OTP/eFuse 分区写入 |
+
+默认情况下，若所选 profile 配置了 AT 复位命令，连接阶段会自动尝试；`--before-reset` / `--no-before-reset` 分别对应强制和禁用策略。OTP/eFuse 分区若未传 `--allow-irreversible`，会在任何分区传输或擦写前拒绝执行。
 
 ### 串口监控（monitor）
 
@@ -215,6 +253,7 @@ Commands:
   write          写入裸机二进制文件
   write-program  写入单个程序二进制
   erase          擦除 Flash
+  read           读取 WS63 的有界 Flash 区间
   info           显示固件信息
   list-ports     列出可用串口
   monitor        串口监控
@@ -223,8 +262,8 @@ Commands:
 
 Options:
   -p, --port <PORT>      串口设备 [env: HISIFLASH_PORT]
-  -b, --baud <BAUD>      波特率 [default: 921600] [env: HISIFLASH_BAUD]
-  -c, --chip <CHIP>      芯片类型 [default: ws63] [env: HISIFLASH_CHIP]
+  -b, --baud <BAUD>      波特率；未指定时使用 profile 推荐值 [env: HISIFLASH_BAUD]
+  -c, --chip <CHIP>      具体芯片 profile [env: HISIFLASH_CHIP]
       --lang <LANG>      语言/地区 (如 en, zh-CN) [env: HISIFLASH_LANG]
   -v, --verbose...       详细输出级别 (-v, -vv, -vvv)
   -q, --quiet            静默模式
@@ -240,8 +279,8 @@ Options:
 | 变量 | 说明 | 默认值 |
 |------|------|--------|
 | `HISIFLASH_PORT` | 默认串口 | - |
-| `HISIFLASH_BAUD` | 默认波特率 | 921600 |
-| `HISIFLASH_CHIP` | 默认芯片类型 | ws63 |
+| `HISIFLASH_BAUD` | 覆盖 profile 推荐波特率 | profile 决定（WS 系通常 921600，BS 系通常 460800） |
+| `HISIFLASH_CHIP` | 具体芯片 profile | 从固件名推断或交互选择 |
 | `HISIFLASH_LANG` | 语言/地区 (如 en, zh-CN) | 自动检测 |
 | `HISIFLASH_NON_INTERACTIVE` | 非交互模式 | false |
 | `RUST_LOG` | 日志级别 | warn（`-v` 时为 info） |
@@ -252,7 +291,7 @@ hisiflash 内置多层重试机制，确保烧录过程的可靠性：
 
 | 操作 | 重试次数 | 说明 |
 |------|---------|------|
-| WS63 AT 自动复位 | 握手期间周期重试 | 以 115200 波特率发送 `AT+RST`，随后立即握手；未连接时约每秒重试 |
+| profile AT 自动复位 | 握手期间周期重试 | 使用 profile 配置的命令与波特率；可用 `--before-reset` / `--no-before-reset` 控制 |
 | 打开串口 | 3 次 | 串口被占用或设备未就绪时自动重试 |
 | 连接握手 | 7 次 | 设备未响应时多次尝试握手 |
 | 下载传输 | 3 次 | 数据传输失败时自动重试 |
@@ -260,11 +299,12 @@ hisiflash 内置多层重试机制，确保烧录过程的可靠性：
 
 这些参数参考了 esptool 和 espflash 的最佳实践，在大多数情况下无需手动配置。
 
-WS63 烧录器会通过同一个串口以 115200、8N1 发送 `AT+RST\r\n`，不等待
-`OK`，而是立即发送 SEBOOT 握手；尚未连接时约每秒重试一次 AT，避免命令
-被应用日志流吞掉。握手阶段使用 10 ms 读超时，完成后恢复原超时；应答按
-完整 12 字节帧和 CRC 校验，并兼容不同 ROM 的状态字节。不支持 AT 的固件
-仍可手动复位。BS2X/BS25 不会发送该命令。
+连接器通过同一串口发送 profile 对应的 AT reset，不等待 `OK`，随后立即进入
+SEBOOT 握手；尚未连接时会周期重试。不同 profile 的命令和 AT 波特率并不相同，
+且部分 profile 没有安全的 AT 命令；此时 `Auto` 退回手动复位，显式
+`--before-reset` 则会失败。握手控制间隔由 `--burn-interval` 设置，范围 1–30 ms，
+默认 10 ms。应答按完整 SEBOOT 帧和 CRC 校验；这些行为已有主机侧协议测试，
+但尚不构成各型号的硬件在环验证。
 
 ## 中断语义（Ctrl-C）
 
@@ -410,16 +450,19 @@ hisiflash/
 │       │   ├── mod.rs
 │       │   ├── seboot.rs   # SEBOOT 协议
 │       │   ├── crc.rs      # CRC16-XMODEM
-│       │   └── ymodem.rs   # YMODEM-1K
+│       │   └── ymodem.rs   # YMODEM 可配置发送 + 流式 1K 接收
 │       ├── image/          # 固件格式
 │       │   ├── mod.rs
 │       │   └── fwpkg.rs    # FWPKG 解析
 │       └── target/         # 芯片支持
 │           ├── mod.rs
 │           ├── chip.rs     # Flasher trait
+│           ├── profile.rs  # 具体型号能力、可用性和验证级别
+│           ├── options.rs  # 擦除/分包/控制间隔/reset/安全选项
 │           └── ws63/
 │               ├── mod.rs
 │               ├── protocol.rs
+│               ├── image_plan.rs # FWPKG 分区到命令的安全规划
 │               └── flasher.rs
 └── hisiflash-cli/          # CLI 工具
     ├── Cargo.toml
@@ -431,7 +474,9 @@ hisiflash/
         ├── config.rs       # 配置文件支持
         ├── serial.rs       # 交互式串口选择
         └── commands/
-            └── mod.rs      # 预留模块
+            ├── flash.rs
+            ├── read.rs     # WS63 有界读取与 no-clobber 完整文件输出
+            └── monitor.rs
 ```
 
 ## 开发

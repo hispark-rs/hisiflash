@@ -4,13 +4,12 @@
 //! allowing the same codebase to support WS63, BS2X, and other HiSilicon chips.
 
 use {
-    crate::{
-        error::{Error, Result},
-        image::fwpkg::Fwpkg,
-        port::{Port, SerialConfig},
-    },
-    std::fmt,
+    crate::{error::Result, image::fwpkg::Fwpkg},
+    std::{fmt, io::Write},
 };
+
+#[cfg(feature = "native")]
+use crate::port::{Port, SerialConfig};
 
 /// Supported chip families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -18,9 +17,9 @@ pub enum ChipFamily {
     /// WS63 series (WiFi + BLE).
     #[default]
     Ws63,
-    /// BS2X series (BS21, BS25, etc. - BLE only).
+    /// Legacy broad BS2X family (exact products use [`crate::ChipProfile`]).
     Bs2x,
-    /// BS25 specific.
+    /// BS25 product family, which requires the TypeSix backend.
     Bs25,
     /// WS53 series.
     Ws53,
@@ -70,34 +69,41 @@ impl ChipFamily {
         }
     }
 
-    /// Check if this chip family supports USB DFU mode.
+    /// Check whether hisiflash implements USB DFU for this family.
     pub fn supports_usb_dfu(&self) -> bool {
-        matches!(self, Self::Bs2x | Self::Bs25)
+        // Capability means an executable hisiflash backend, not a theoretical
+        // hardware feature.  USB DFU is intentionally unavailable until the
+        // dedicated transport is implemented.
+        false
     }
 
-    /// Check if this chip family supports eFuse operations.
+    /// Check whether hisiflash implements eFuse operations for this family.
     pub fn supports_efuse(&self) -> bool {
-        true // All HiSilicon chips support eFuse
+        // This reports executable tool support, not the chip's hardware
+        // capability.  No eFuse operation exists in the public flasher API.
+        false
     }
 
-    fn uses_at_reset_before_connect(self) -> bool {
-        matches!(self, Self::Ws63)
-    }
-
-    /// Check if this chip family requires signed firmware.
+    /// Check whether hisiflash enforces a signed-firmware policy for this family.
     pub fn requires_signed_firmware(&self) -> bool {
-        // Some chips require signed firmware for security
-        matches!(self, Self::Ws63 | Self::Bs2x | Self::Bs25)
+        // hisiflash currently neither signs nor verifies a target-specific
+        // signing policy, so do not advertise this as an implemented feature.
+        false
     }
 
-    /// Get the chip family from a string name.
+    /// Parse a legacy broad-family name.
+    ///
+    /// This deliberately accepts only broad family names. Historical
+    /// exact-product aliases such as `bs21` fail closed; call
+    /// [`super::find_chip_profile`] for a concrete product so its AT reset
+    /// command and baud settings are not lost by converting it to a family.
     pub fn from_name(name: &str) -> Option<Self> {
         match name
-            .to_lowercase()
+            .to_ascii_lowercase()
             .as_str()
         {
             "ws63" => Some(Self::Ws63),
-            "bs2x" | "bs21" => Some(Self::Bs2x),
+            "bs2x" => Some(Self::Bs2x),
             "bs25" => Some(Self::Bs25),
             "ws53" => Some(Self::Ws53),
             "sw39" => Some(Self::Sw39),
@@ -183,6 +189,22 @@ impl Default for ChipConfig {
 /// This trait provides a unified interface for flashing firmware,
 /// allowing the CLI to work with any chip family through a common API.
 pub trait Flasher {
+    /// Apply runtime transfer options before connecting to the target.
+    ///
+    /// The default preserves compatibility for third-party flasher
+    /// implementations: reference defaults are accepted, while non-default
+    /// controls fail explicitly instead of being silently ignored.
+    fn configure(&mut self, options: super::FlashOptions) -> Result<()> {
+        let options = options.validate()?;
+        if options == super::FlashOptions::default() {
+            Ok(())
+        } else {
+            Err(crate::Error::Unsupported(
+                "this target does not implement configurable transfer options".into(),
+            ))
+        }
+    }
+
     /// Connect to the device and perform handshake.
     fn connect(&mut self) -> Result<()>;
 
@@ -194,6 +216,11 @@ pub trait Flasher {
     /// * `filter` - Optional filter for partition names (None = flash all)
     /// * `progress` - Progress callback (partition_name, current_bytes,
     ///   total_bytes)
+    ///
+    /// The built-in WS63-style backend verifies the FWPKG header/table CRC by
+    /// default before transferring LoaderBoot. Set
+    /// [`super::FlashOptions::verify_fwpkg_crc`] to `false` only for an
+    /// explicit unchecked workflow.
     fn flash_fwpkg(
         &mut self,
         fwpkg: &Fwpkg,
@@ -201,11 +228,47 @@ pub trait Flasher {
         progress: &mut dyn FnMut(&str, usize, usize),
     ) -> Result<()>;
 
-    /// Flash raw binary files.
+    /// Flash an app-only FWPKG using an externally supplied LoaderBoot image.
+    ///
+    /// Unlike [`Self::write_bins`], this preserves each partition's type and
+    /// declared burn region for safe target-specific command dispatch.
+    fn flash_fwpkg_with_loader(
+        &mut self,
+        loaderboot: &[u8],
+        fwpkg: &Fwpkg,
+        filter: Option<&[&str]>,
+        progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<()> {
+        let _ = (loaderboot, fwpkg, filter, progress);
+        Err(crate::Error::Unsupported(
+            "external LoaderBoot FWPKG flashing is not supported by this target".into(),
+        ))
+    }
+
+    /// Flash raw binary files as ordinary partitions.
+    ///
+    /// This is a low-level escape hatch: raw binaries have no typed FWPKG
+    /// metadata or package CRC, so callers are responsible for validating
+    /// addresses, image identity, and whether a destination is irreversible.
     fn write_bins(&mut self, loaderboot: &[u8], bins: &[(&[u8], u32)]) -> Result<()>;
 
     /// Erase entire flash.
     fn erase_all(&mut self) -> Result<()>;
+
+    /// Read exactly `size` bytes from flash into a streaming output.
+    fn read_flash(
+        &mut self,
+        loaderboot: &[u8],
+        address: u32,
+        size: u32,
+        output: &mut dyn Write,
+        progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<()> {
+        let _ = (loaderboot, address, size, output, progress);
+        Err(crate::Error::Unsupported(
+            "flash readback is not supported by this target".into(),
+        ))
+    }
 
     /// Reset the device.
     fn reset(&mut self) -> Result<()>;
@@ -268,25 +331,12 @@ impl ChipFamily {
         late_baud: bool,
         verbose: u8,
     ) -> Result<Box<dyn Flasher>> {
-        match self {
-            Self::Ws63 | Self::Bs2x | Self::Bs25 => {
-                // WS63/BS2X/BS25 currently share the same serial SEBOOT/YMODEM
-                // transport implementation. Chip-specific quirks are handled in
-                // the shared protocol layer.
-                let flasher = super::ws63::flasher::Ws63Flasher::open(port_name, target_baud)?
-                    .with_late_baud(late_baud)
-                    .with_at_reset(self.uses_at_reset_before_connect())
-                    .with_finish_without_c(!matches!(self, Self::Bs2x | Self::Bs25))
-                    .with_verbose(verbose);
-                Ok(Box::new(flasher))
-            },
-            Self::Ws53 | Self::Sw39 => Err(Error::Unsupported(format!(
-                "{self} series support coming soon"
-            ))),
-            Self::Generic => Err(Error::Unsupported(
-                "Cannot create flasher for generic chip family".into(),
-            )),
-        }
+        super::default_profile_for_family(*self).create_flasher(
+            port_name,
+            target_baud,
+            late_baud,
+            verbose,
+        )
     }
 
     /// Create a flasher with an existing port (generic, works for any Port
@@ -323,20 +373,13 @@ impl ChipFamily {
         verbose: u8,
         cancel: crate::CancelContext,
     ) -> Result<Box<dyn Flasher>> {
-        match self {
-            Self::Ws63 | Self::Bs2x | Self::Bs25 => {
-                let flasher =
-                    super::ws63::flasher::Ws63Flasher::with_cancel(port, target_baud, cancel)
-                        .with_late_baud(late_baud)
-                        .with_at_reset(self.uses_at_reset_before_connect())
-                        .with_finish_without_c(!matches!(self, Self::Bs2x | Self::Bs25))
-                        .with_verbose(verbose);
-                Ok(Box::new(flasher))
-            },
-            _ => Err(Error::Unsupported(format!(
-                "Unsupported chip family for generic port: {self}"
-            ))),
-        }
+        super::default_profile_for_family(*self).create_flasher_with_port_and_cancel(
+            port,
+            target_baud,
+            late_baud,
+            verbose,
+            cancel,
+        )
     }
 
     /// Create a flasher with full serial configuration (P0: 完整配置支持).
@@ -360,22 +403,8 @@ impl ChipFamily {
         late_baud: bool,
         verbose: u8,
     ) -> Result<Box<dyn Flasher>> {
-        match self {
-            Self::Ws63 | Self::Bs2x | Self::Bs25 => {
-                let flasher = super::ws63::flasher::Ws63Flasher::open_with_config(config)?
-                    .with_late_baud(late_baud)
-                    .with_at_reset(self.uses_at_reset_before_connect())
-                    .with_finish_without_c(!matches!(self, Self::Bs2x | Self::Bs25))
-                    .with_verbose(verbose);
-                Ok(Box::new(flasher))
-            },
-            Self::Ws53 | Self::Sw39 => Err(Error::Unsupported(format!(
-                "{self} series support coming soon"
-            ))),
-            Self::Generic => Err(Error::Unsupported(
-                "Cannot create flasher for generic chip family".into(),
-            )),
-        }
+        super::default_profile_for_family(*self)
+            .create_flasher_with_config(config, late_baud, verbose)
     }
 }
 
@@ -415,12 +444,13 @@ pub trait ChipOps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
     #[test]
     fn test_chip_family_from_name() {
         assert_eq!(ChipFamily::from_name("ws63"), Some(ChipFamily::Ws63));
         assert_eq!(ChipFamily::from_name("BS2X"), Some(ChipFamily::Bs2x));
-        assert_eq!(ChipFamily::from_name("bs21"), Some(ChipFamily::Bs2x));
+        assert_eq!(ChipFamily::from_name("bs21"), None);
         assert_eq!(ChipFamily::from_name("bs25"), Some(ChipFamily::Bs25));
         assert_eq!(ChipFamily::from_name("ws53"), Some(ChipFamily::Ws53));
         assert_eq!(ChipFamily::from_name("sw39"), Some(ChipFamily::Sw39));
@@ -478,10 +508,46 @@ mod tests {
     }
 
     #[test]
-    fn test_at_reset_is_ws63_only() {
-        assert!(ChipFamily::Ws63.uses_at_reset_before_connect());
-        assert!(!ChipFamily::Bs2x.uses_at_reset_before_connect());
-        assert!(!ChipFamily::Bs25.uses_at_reset_before_connect());
+    fn test_family_defaults_do_not_guess_product_at_reset() {
+        assert_eq!(
+            super::super::default_profile_for_family(ChipFamily::Ws63)
+                .at_reset
+                .unwrap()
+                .command,
+            "at+rst"
+        );
+        assert_eq!(
+            super::super::default_profile_for_family(ChipFamily::Bs2x).at_reset,
+            None
+        );
+        assert_eq!(
+            super::super::default_profile_for_family(ChipFamily::Bs25).at_reset,
+            None
+        );
+    }
+
+    #[test]
+    fn test_exact_profile_is_not_implicitly_parsed_as_a_family() {
+        let profile = super::super::find_chip_profile("hi2131").unwrap();
+        assert_eq!(profile.name, "hi2131");
+        assert_eq!(
+            profile
+                .at_reset
+                .unwrap()
+                .command,
+            "at+reset"
+        );
+        assert_eq!(
+            profile
+                .at_reset
+                .unwrap()
+                .baud_rate,
+            9_600
+        );
+        assert_eq!(ChipFamily::from_name("hi2131"), None);
+        assert_eq!(ChipFamily::from_name("bs21"), None);
+        assert_eq!(ChipFamily::from_name("hi3322"), None);
+        assert_eq!(ChipFamily::from_name("3322"), None);
     }
 
     #[test]
@@ -528,31 +594,44 @@ mod tests {
 
     #[test]
     fn test_chip_family_usb_dfu() {
-        assert!(!ChipFamily::Ws63.supports_usb_dfu());
-        assert!(ChipFamily::Bs2x.supports_usb_dfu());
-        assert!(ChipFamily::Bs25.supports_usb_dfu());
-        assert!(!ChipFamily::Generic.supports_usb_dfu());
-    }
-
-    #[test]
-    fn test_chip_family_efuse() {
-        // All chips support eFuse
         for family in [
             ChipFamily::Ws63,
             ChipFamily::Bs2x,
             ChipFamily::Bs25,
+            ChipFamily::Ws53,
+            ChipFamily::Sw39,
             ChipFamily::Generic,
         ] {
-            assert!(family.supports_efuse());
+            assert!(!family.supports_usb_dfu());
+        }
+    }
+
+    #[test]
+    fn test_chip_family_efuse() {
+        for family in [
+            ChipFamily::Ws63,
+            ChipFamily::Bs2x,
+            ChipFamily::Bs25,
+            ChipFamily::Ws53,
+            ChipFamily::Sw39,
+            ChipFamily::Generic,
+        ] {
+            assert!(!family.supports_efuse());
         }
     }
 
     #[test]
     fn test_chip_family_signed_firmware() {
-        assert!(ChipFamily::Ws63.requires_signed_firmware());
-        assert!(ChipFamily::Bs2x.requires_signed_firmware());
-        assert!(ChipFamily::Bs25.requires_signed_firmware());
-        assert!(!ChipFamily::Generic.requires_signed_firmware());
+        for family in [
+            ChipFamily::Ws63,
+            ChipFamily::Bs2x,
+            ChipFamily::Bs25,
+            ChipFamily::Ws53,
+            ChipFamily::Sw39,
+            ChipFamily::Generic,
+        ] {
+            assert!(!family.requires_signed_firmware());
+        }
     }
 
     #[test]
@@ -577,18 +656,18 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[test]
-    fn test_create_flasher_supported_shared_seboot_chips() {
+    fn test_create_flasher_legacy_bs2x_uses_available_seboot_backend() {
         let result = ChipFamily::Bs2x.create_flasher("/dev/null", 115200, false, 0);
-        assert!(!matches!(result, Err(Error::Unsupported(_))));
-
-        let result = ChipFamily::Bs25.create_flasher("/dev/null", 115200, false, 0);
         assert!(!matches!(result, Err(Error::Unsupported(_))));
     }
 
     #[cfg(feature = "native")]
     #[test]
     fn test_create_flasher_unsupported_chip() {
+        let result = ChipFamily::Bs25.create_flasher("/dev/null", 115200, false, 0);
+        assert!(matches!(result, Err(Error::Unsupported(_))));
+
         let result = ChipFamily::Generic.create_flasher("/dev/null", 115200, false, 0);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(Error::Unsupported(_))));
     }
 }

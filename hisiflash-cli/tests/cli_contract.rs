@@ -27,6 +27,24 @@ fn short_help_exits_zero_and_writes_stdout_only() {
 }
 
 #[test]
+fn read_help_is_localized_and_lists_required_controls() {
+    let mut cmd = cli_cmd();
+    cmd.env("HISIFLASH_LANG", "en")
+        .args(["read", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Read a bounded flash range")
+                .and(predicate::str::contains("--address"))
+                .and(predicate::str::contains("--size"))
+                .and(predicate::str::contains("--output"))
+                .and(predicate::str::contains("--before-reset"))
+                .and(predicate::str::contains("--reset")),
+        )
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
 fn version_exits_zero_and_writes_stdout_only() {
     let mut cmd = cli_cmd();
     cmd.arg("--version")
@@ -220,6 +238,80 @@ fn exit_code_two_for_usage_error_missing_required_arg() {
         .stderr(predicate::str::contains("firmware").or(predicate::str::contains("固件")));
 }
 
+#[test]
+fn read_missing_required_arguments_exit_two() {
+    let mut cmd = cli_cmd();
+    cmd.env("HISIFLASH_LANG", "en")
+        .args(["read", "context.fwpkg"])
+        .assert()
+        .failure()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("--address"));
+}
+
+#[test]
+fn transfer_value_validation_errors_exit_two() {
+    for args in [
+        vec!["flash", "fw.fwpkg", "--erase-mode", "invalid"],
+        vec!["flash", "fw.fwpkg", "--packet-size", "1000"],
+        vec!["flash", "fw.fwpkg", "--burn-interval", "31"],
+        vec![
+            "read",
+            "context.fwpkg",
+            "--address",
+            "0x1000",
+            "--size",
+            "0",
+            "--output",
+            "dump.bin",
+        ],
+    ] {
+        let mut cmd = cli_cmd();
+        cmd.env("HISIFLASH_LANG", "en")
+            .args(args)
+            .assert()
+            .failure()
+            .code(2)
+            .stdout(predicate::str::is_empty());
+    }
+}
+
+#[test]
+fn reset_option_conflicts_exit_two() {
+    for args in [
+        vec![
+            "write",
+            "--loaderboot",
+            "loaderboot.bin",
+            "--before-reset",
+            "--no-before-reset",
+        ],
+        vec![
+            "read",
+            "context.fwpkg",
+            "--address",
+            "0x1000",
+            "--size",
+            "128",
+            "--output",
+            "dump.bin",
+            "--before-reset",
+            "--no-before-reset",
+        ],
+        vec!["flash", "fw.fwpkg", "--monitor", "--no-reset"],
+    ] {
+        let mut cmd = cli_cmd();
+        cmd.env("HISIFLASH_LANG", "en")
+            .args(args)
+            .assert()
+            .failure()
+            .code(2)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+}
+
 /// Exit code 3: configuration error
 #[test]
 fn exit_code_three_for_config_error_invalid_file() {
@@ -276,6 +368,35 @@ fn exit_code_four_for_device_not_found() {
         .assert()
         .failure()
         .code(4);
+}
+
+/// Exit code 5: recognized chip with an unavailable protocol backend.
+#[test]
+fn bs25_reports_unsupported_before_opening_serial_port() {
+    let dir = tempdir().expect("tempdir should be created");
+    let loaderboot = dir
+        .path()
+        .join("loaderboot.bin");
+    let app = dir
+        .path()
+        .join("app.bin");
+    fs::write(&loaderboot, b"lb").expect("write loaderboot");
+    fs::write(&app, b"app").expect("write app bin");
+
+    let mut cmd = cli_cmd();
+    cmd.arg("-p")
+        .arg("INVALID_PORT_MUST_NOT_BE_OPENED")
+        .arg("--chip")
+        .arg("bs25")
+        .arg("write")
+        .arg("--loaderboot")
+        .arg(&loaderboot)
+        .arg("--bin")
+        .arg(format!("{}:0x00800000", app.display()))
+        .assert()
+        .failure()
+        .code(5)
+        .stderr(predicate::str::contains("TypeSix"));
 }
 
 /// Exit code 130: cancelled (Ctrl+C)

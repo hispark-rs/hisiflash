@@ -18,9 +18,9 @@
 
 | 级别 | 契约 | 当前行为 | 测试映射 |
 |---|---|---|---|
-| P0 | 子命令集合稳定 | `flash/write/write-program/erase/info/list-ports/monitor/completions` 可解析 | `cli_tests::test_build_localized_command_has_subcommands` |
+| P0 | 子命令集合稳定 | `flash/write/write-program/erase/read/info/list-ports/monitor/completions` 可解析 | `cli_tests::test_build_localized_command_has_subcommands` |
 | P0 | 全局参数解析稳定 | `--port --baud --chip --lang -v -q --non-interactive --confirm-port --list-all-ports --config` | `cli_tests::test_cli_global_options` |
-| P0 | 关键子命令参数语义稳定 | 各命令关键参数与默认值固定（如 `monitor --monitor-baud` 默认 `115200`） | `test_cli_parse_flash* / test_cli_parse_write* / test_cli_parse_info* / test_cli_parse_list_ports* / test_cli_parse_monitor*` |
+| P0 | 关键子命令参数语义稳定 | 各命令关键参数与默认值固定（含 read、传输控制，以及 `monitor --monitor-baud` 默认 `115200`） | `test_cli_parse_flash* / test_cli_parse_write* / test_cli_parse_read* / test_cli_parse_transfer* / test_cli_parse_info* / test_cli_parse_list_ports* / test_cli_parse_monitor*` |
 | P0 | 十六进制地址解析规则稳定 | 支持 `0x`、下划线、大小写，非法输入报错 | `test_parse_hex_u32_*`、`test_parse_bin_arg_*` |
 | P1 | 选项终止符 `--` 语义稳定 | `--` 后支持以 `-` 开头的操作数 | `option_terminator_allows_dash_prefixed_operand`、`option_terminator_with_flash_command` |
 
@@ -76,7 +76,7 @@
 |---|---|---|---|
 | P0 | 中英文帮助标题稳定 | zh-CN 与 en 的标题、分区名符合预期 | `test_main_help_zh_cn_has_localized_headings`、`test_main_help_en_has_english_headings` |
 | P0 | zh-CN 无英文泄漏 | 关键帮助文本在 zh-CN 输出中不出现英文模板文案 | `test_main_help_no_english_leaks_zh_cn`、`test_subcmd_help_flash_no_english_leaks_zh_cn` |
-| P1 | 子命令帮助本地化完整 | 子命令 about/参数说明/全局参数传播 | `test_subcmd_help_flash_zh_cn_has_localized_content`、`test_subcmd_help_flash_global_args_propagated`、`test_all_subcommands_have_localized_about_zh_cn` |
+| P1 | 子命令帮助本地化完整 | 子命令 about/参数说明/全局参数传播 | `test_subcmd_help_flash_zh_cn_has_localized_content`、`test_subcmd_help_flash_transfer_options_zh_cn`、`test_subcmd_help_read_zh_cn_localized`、`test_subcmd_help_flash_global_args_propagated`、`test_all_subcommands_have_localized_about_zh_cn` |
 | P1 | 语言回退策略稳定 | locale 变体映射（`zh_* -> zh-CN`, 其他回退 `en`） | `locale_tests::*` |
 
 ---

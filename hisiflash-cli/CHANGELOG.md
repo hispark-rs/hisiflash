@@ -8,10 +8,32 @@ with pre-release tags.
 
 ## [Unreleased]
 
+### Added
+- Added concrete `--chip` profile choices with alias-aware firmware-name
+  inference and interactive selection, including `hi3322` (`3322`) and
+  `hi3372`. BS25 remains recognizable but reports that its required TypeSix
+  backend is unavailable before a serial port is opened.
+- Added `--erase-mode normal|all|none|maintenance`, `--packet-size
+  1024|2048|4096|8192`, and `--burn-interval 1..30` controls to flash/write
+  workflows.
+- Added `--before-reset` / `--no-before-reset` for profile-aware pre-handshake
+  reset policy and `--no-reset` for post-write behavior.
+- Added `--allow-irreversible`; FWPKG OTP/eFuse partitions are rejected before
+  partition transfer or erase unless the user explicitly authorizes them.
+- Added `read <firmware> --address <u32> --size <nonzero-u32> --output <path>`
+  for WS63. App-only packages accept an external `--loaderboot`; packages that
+  already contain LoaderBoot reject an external override.
+
 ### Changed
-- WS63 flash, write, and erase connections now interleave best-effort `AT+RST`
-  attempts with the SEBOOT handshake, retrying while disconnected; devices
-  without AT support still use the manual-reset fallback.
+- Readback writes to a temporary file in the destination directory and only
+  publishes with no-clobber semantics after a complete, synced transfer
+  and a final cancellation check. Successful `persist_noclobber` is the output
+  commit point. Existing outputs are never overwritten, and readback does not
+  reset by default (`--reset` opts in).
+- Flash, write, and erase connections now use the selected profile's AT reset
+  command and baud. Profiles without AT support use the manual-reset fallback.
+- CLI capability text distinguishes host-side `ProtocolTested` coverage from
+  hardware validation. USB DFU remains unavailable for every profile.
 
 ### Fixed
 - Accept CRC-valid WS63 Boot ROM success acknowledgements with variant status

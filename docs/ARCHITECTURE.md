@@ -1,5 +1,7 @@
 # HisiFlash 项目结构设计
 
+> **文档状态说明：历史设计快照。** 本文包含尚未实现或已经调整的早期接口与目录设想，不作为当前能力声明。当前支持范围以根 `README.md`、[`COMPARISON.md`](COMPARISON.md) 和 [`protocols/PROTOCOL.md`](protocols/PROTOCOL.md) 为准；尤其不能从本文推断 BS25 SEBOOT、USB DFU 或列出的预留 CLI 已经可用。
+
 ## 目录结构
 
 ```

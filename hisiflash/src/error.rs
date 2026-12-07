@@ -13,6 +13,7 @@ pub enum Error {
     Io(#[from] io::Error),
 
     /// Serial port error.
+    #[cfg(feature = "native")]
     #[error("Serial port error: {0}")]
     Serial(#[from] serialport::Error),
 
@@ -44,6 +45,15 @@ pub enum Error {
     /// Protocol error.
     #[error("Protocol error: {0}")]
     Protocol(String),
+
+    /// A CRC-valid SEBOOT acknowledgement explicitly rejected a command.
+    #[error("SEBOOT command rejected: result=0x{result:02X}, status=0x{status:02X}")]
+    CommandRejected {
+        /// Result byte returned by the device.
+        result: u8,
+        /// Device-specific status byte returned by the device.
+        status: u8,
+    },
 
     /// YMODEM transfer error.
     #[error("YMODEM error: {0}")]
@@ -109,6 +119,15 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("invalid frame")
+        );
+
+        let err = Error::CommandRejected {
+            result: 0x00,
+            status: 0x37,
+        };
+        assert_eq!(
+            err.to_string(),
+            "SEBOOT command rejected: result=0x00, status=0x37"
         );
 
         let err = Error::Ymodem("transfer aborted".into());

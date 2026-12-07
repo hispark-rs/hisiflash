@@ -22,7 +22,7 @@
 //! ```
 
 use {
-    crate::protocol::crc::crc16_xmodem,
+    crate::{error::Error, protocol::crc::crc16_xmodem},
     byteorder::{LittleEndian, WriteBytesExt},
 };
 
@@ -35,8 +35,39 @@ pub const FWPKG_MAGIC: u32 = 0xEFBEADDF;
 /// ACK result code for success.
 pub const ACK_SUCCESS: u8 = 0x5A;
 
-/// ACK result code for failure.
+/// A legacy failure result observed on some devices.
+///
+/// Any result other than [`ACK_SUCCESS`] must be treated as failure; callers
+/// must not assume `0x00` is the only rejection value.
+#[deprecated(note = "treat every ACK result other than ACK_SUCCESS as failure")]
 pub const ACK_FAILURE: u8 = 0x00;
+
+/// The target storage format carried by a flash-image download command.
+///
+/// These values are part of the SEBOOT wire protocol. In particular, ROM is
+/// encoded as `2` (not as a boolean flag) and eMMC is encoded as `3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FlashFormat {
+    /// Ordinary SPI/NOR flash image.
+    Normal = 0,
+    /// ROM image.
+    Rom = 2,
+    /// eMMC image.
+    Emmc = 3,
+}
+
+/// Mode flag carried by the dedicated NV/KV download command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum NvFlag {
+    /// Normal NV update.
+    Normal = 0,
+    /// Whole-flash erase mode.
+    EraseAll = 1,
+    /// Maintenance NV update.
+    Maintenance = 2,
+}
 
 /// SEBOOT command types (frame type field).
 ///
@@ -140,18 +171,32 @@ pub enum ImageType {
     FlashBoot3892 = 17,
 }
 
-impl From<u32> for ImageType {
-    fn from(value: u32) -> Self {
+impl TryFrom<u32> for ImageType {
+    type Error = Error;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
-            0 => Self::Loader,
-            2 => Self::KvNv,
-            3 => Self::Efuse,
-            4 => Self::Otp,
-            5 => Self::FlashBoot,
-            6 => Self::Factory,
-            7 => Self::Version,
-            // Default to Normal for unknown or value 1
-            _ => Self::Normal,
+            0 => Ok(Self::Loader),
+            1 => Ok(Self::Normal),
+            2 => Ok(Self::KvNv),
+            3 => Ok(Self::Efuse),
+            4 => Ok(Self::Otp),
+            5 => Ok(Self::FlashBoot),
+            6 => Ok(Self::Factory),
+            7 => Ok(Self::Version),
+            8 => Ok(Self::SecurityA),
+            9 => Ok(Self::SecurityB),
+            10 => Ok(Self::SecurityC),
+            11 => Ok(Self::ProtocolA),
+            12 => Ok(Self::AppsA),
+            13 => Ok(Self::RadioConfig),
+            14 => Ok(Self::Rom),
+            15 => Ok(Self::Emmc),
+            16 => Ok(Self::Database),
+            17 => Ok(Self::FlashBoot3892),
+            _ => Err(Error::Unsupported(format!(
+                "unknown SEBOOT image type {value}"
+            ))),
         }
     }
 }
@@ -238,7 +283,7 @@ impl SebootFrame {
     /// - Formal: 1 byte (0x00 for normal)
     /// - ~Formal: 1 byte (0xFF)
     /// - CRC16: 2 bytes
-    pub fn download_flash_image(addr: u32, len: u32, erase_size: u32, is_rom: bool) -> Self {
+    pub fn download_flash_image(addr: u32, len: u32, erase_size: u32, format: FlashFormat) -> Self {
         let mut frame = Self::new(CommandType::DownloadFlashImage);
         // Writing to Vec<u8> with byteorder never fails - Vec will grow as needed
         frame
@@ -253,7 +298,7 @@ impl SebootFrame {
             .data
             .write_u32::<LittleEndian>(erase_size)
             .expect("Vec<u8> write cannot fail");
-        let formal = u8::from(is_rom);
+        let formal = format as u8;
         frame
             .data
             .push(formal);
@@ -290,7 +335,7 @@ impl SebootFrame {
 
     /// Build download NV frame.
     #[allow(clippy::unwrap_used)] // Writing to Vec<u8> cannot fail
-    pub fn download_nv(addr: u32, len: u32, erase_size: u32, erase_all: bool) -> Self {
+    pub fn download_nv(addr: u32, len: u32, erase_size: u32, flag: NvFlag) -> Self {
         let mut frame = Self::new(CommandType::DownloadNv);
         frame
             .data
@@ -310,7 +355,7 @@ impl SebootFrame {
             .unwrap(); // encItemCnt
         frame
             .data
-            .write_u16::<LittleEndian>(u16::from(erase_all))
+            .write_u16::<LittleEndian>(flag as u16)
             .unwrap(); // flag
         frame
     }
@@ -402,7 +447,7 @@ impl SebootFrame {
 
     /// Build erase all flash frame.
     pub fn erase_all() -> Self {
-        Self::download_flash_image(0, 0, 0xFFFFFFFF, false)
+        Self::download_flash_image(0, 0, 0xFFFFFFFF, FlashFormat::Normal)
     }
 
     /// Build the complete frame data.
@@ -448,20 +493,26 @@ impl SebootFrame {
     }
 }
 
-/// SEBOOT ACK frame parser.
-#[derive(Debug)]
+/// A successfully decoded SEBOOT ACK frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SebootAck {
     /// Frame type from response.
     pub frame_type: u8,
     /// Result code (0x5A = success).
     pub result: u8,
-    /// Error code (if result != 0x5A).
+    /// Device status on success, or error detail on failure.
+    ///
+    /// Some ROM revisions return `0xA5` here even when `result` reports
+    /// success, so this byte must not independently determine success.
     pub error_code: u8,
 }
 
 impl SebootAck {
-    /// Minimum ACK frame length.
-    pub const MIN_LEN: usize = 12;
+    /// Exact ACK frame length.
+    pub const FRAME_LEN: usize = 12;
+
+    /// Minimum ACK frame length retained for source compatibility.
+    pub const MIN_LEN: usize = Self::FRAME_LEN;
 
     /// Expected ACK frame for handshake success.
     pub const HANDSHAKE_ACK: [u8; 12] = [
@@ -469,34 +520,67 @@ impl SebootAck {
         0x0C, 0x00, // Length = 12
         0xE1, 0x1E, // Type = 0xE1 (ACK), ~Type = 0x1E
         0x5A, 0x00, // Result = 0x5A (success), ErrorCode = 0
-        0x00, 0x00, // CRC16 (placeholder)
+        0x95, 0x22, // CRC16/XMODEM over the first ten bytes
     ];
 
-    /// Parse an ACK frame from raw data.
-    pub fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < Self::MIN_LEN {
-            return None;
+    /// Decode one exact ACK frame and validate all structural fields and CRC.
+    pub fn decode(frame: &[u8]) -> std::result::Result<Self, AckDecodeError> {
+        if frame.len() != Self::FRAME_LEN {
+            return Err(AckDecodeError::InvalidLength {
+                actual: frame.len(),
+            });
         }
 
-        // Find magic
-        let magic_pos = data
-            .windows(4)
-            .position(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == FRAME_MAGIC)?;
+        let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        if magic != FRAME_MAGIC {
+            return Err(AckDecodeError::InvalidMagic { actual: magic });
+        }
 
-        let frame = &data[magic_pos..];
-        if frame.len() < Self::MIN_LEN {
-            return None;
+        let declared_length = u16::from_le_bytes([frame[4], frame[5]]);
+        if usize::from(declared_length) != Self::FRAME_LEN {
+            return Err(AckDecodeError::InvalidDeclaredLength {
+                actual: declared_length,
+            });
         }
 
         let frame_type = frame[6];
-        let result = frame[8];
-        let error_code = frame[9];
+        if frame_type != CommandType::Ack as u8 {
+            return Err(AckDecodeError::InvalidFrameType { actual: frame_type });
+        }
 
-        Some(Self {
+        let complement = frame[7];
+        let expected_complement = !frame_type;
+        if complement != expected_complement {
+            return Err(AckDecodeError::InvalidComplement {
+                actual: complement,
+                expected: expected_complement,
+            });
+        }
+
+        let expected_crc = crc16_xmodem(&frame[..Self::FRAME_LEN - 2]);
+        let actual_crc =
+            u16::from_le_bytes([frame[Self::FRAME_LEN - 2], frame[Self::FRAME_LEN - 1]]);
+        if actual_crc != expected_crc {
+            return Err(AckDecodeError::CrcMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+            });
+        }
+
+        Ok(Self {
             frame_type,
-            result,
-            error_code,
+            result: frame[8],
+            error_code: frame[9],
         })
+    }
+
+    /// Scan noisy input for the first complete, structurally valid ACK frame.
+    ///
+    /// Invalid frames are not accepted as ACKs. Callers processing a stream
+    /// should retain the final `FRAME_LEN - 1` bytes between reads so a split
+    /// frame can be completed by the next chunk.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        find_ack(data).map(|matched| matched.ack)
     }
 
     /// Check if this is a successful response.
@@ -510,26 +594,141 @@ impl SebootAck {
     }
 }
 
-/// Check if data contains a valid handshake ACK pattern.
+/// Failure encountered while decoding a SEBOOT ACK frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckDecodeError {
+    /// Input was not exactly one ACK frame long.
+    InvalidLength {
+        /// Actual input length.
+        actual: usize,
+    },
+    /// The frame magic was not `0xDEADBEEF`.
+    InvalidMagic {
+        /// Actual magic value.
+        actual: u32,
+    },
+    /// The frame's declared length was not twelve bytes.
+    InvalidDeclaredLength {
+        /// Actual declared length.
+        actual: u16,
+    },
+    /// The frame type was not the SEBOOT ACK type (`0xE1`).
+    InvalidFrameType {
+        /// Actual frame type.
+        actual: u8,
+    },
+    /// The command complement byte did not match the frame type.
+    InvalidComplement {
+        /// Actual complement byte.
+        actual: u8,
+        /// Expected complement byte.
+        expected: u8,
+    },
+    /// The trailing CRC did not match the frame contents.
+    CrcMismatch {
+        /// Expected CRC calculated from the frame.
+        expected: u16,
+        /// CRC received on the wire.
+        actual: u16,
+    },
+}
+
+impl std::fmt::Display for AckDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidLength { actual } => {
+                write!(
+                    f,
+                    "invalid ACK length {actual}; expected {}",
+                    SebootAck::FRAME_LEN
+                )
+            },
+            Self::InvalidMagic { actual } => write!(f, "invalid ACK magic 0x{actual:08X}"),
+            Self::InvalidDeclaredLength { actual } => {
+                write!(f, "invalid ACK declared length {actual}")
+            },
+            Self::InvalidFrameType { actual } => {
+                write!(f, "invalid ACK frame type 0x{actual:02X}")
+            },
+            Self::InvalidComplement { actual, expected } => write!(
+                f,
+                "invalid ACK complement 0x{actual:02X}; expected 0x{expected:02X}"
+            ),
+            Self::CrcMismatch { expected, actual } => write!(
+                f,
+                "ACK CRC mismatch: expected 0x{expected:04X}, got 0x{actual:04X}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AckDecodeError {}
+
+/// Location and contents of a valid ACK found in a byte stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckMatch {
+    /// Byte offset where the ACK starts.
+    pub start: usize,
+    /// Byte offset immediately after the ACK.
+    pub end: usize,
+    /// Decoded ACK contents.
+    pub ack: SebootAck,
+}
+
+/// Scan noisy input for the first CRC-valid SEBOOT ACK, including failure ACKs.
+pub fn find_ack(data: &[u8]) -> Option<AckMatch> {
+    if data.len() < SebootAck::FRAME_LEN {
+        return None;
+    }
+
+    (0..=data.len() - SebootAck::FRAME_LEN).find_map(|start| {
+        let end = start + SebootAck::FRAME_LEN;
+        SebootAck::decode(&data[start..end])
+            .ok()
+            .map(|ack| AckMatch { start, end, ack })
+    })
+}
+
+/// Scan noisy input for the first complete, CRC-valid handshake success ACK.
+///
+/// Valid failure ACKs are skipped so a later success ACK in the same buffered
+/// stream can still be found.
+pub fn find_handshake_ack(data: &[u8]) -> Option<AckMatch> {
+    let mut offset = 0;
+    while let Some(matched) = find_ack(&data[offset..]) {
+        let adjusted = AckMatch {
+            start: offset + matched.start,
+            end: offset + matched.end,
+            ack: matched.ack,
+        };
+        if adjusted
+            .ack
+            .is_handshake_ack()
+        {
+            return Some(adjusted);
+        }
+        offset = adjusted.end;
+    }
+    None
+}
+
+/// Check if data contains a complete, CRC-valid handshake success ACK.
 pub fn contains_handshake_ack(data: &[u8]) -> bool {
-    // Look for the pattern: Magic + Length(12) + Type(E1) + ~Type(1E) + Result(5A)
-    data.windows(10)
-        .any(|w| {
-            w[0] == 0xEF
-                && w[1] == 0xBE
-                && w[2] == 0xAD
-                && w[3] == 0xDE
-                && w[4] == 0x0C
-                && w[5] == 0x00
-                && w[6] == 0xE1
-                && w[7] == 0x1E
-                && w[8] == 0x5A
-        })
+    find_handshake_ack(data).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ack_frame(result: u8, status: u8) -> [u8; SebootAck::FRAME_LEN] {
+        let mut frame = [
+            0xEF, 0xBE, 0xAD, 0xDE, 0x0C, 0x00, 0xE1, 0x1E, result, status, 0x00, 0x00,
+        ];
+        let crc = crc16_xmodem(&frame[..SebootAck::FRAME_LEN - 2]);
+        frame[SebootAck::FRAME_LEN - 2..].copy_from_slice(&crc.to_le_bytes());
+        frame
+    }
 
     #[test]
     fn test_command_type_reversed() {
@@ -591,7 +790,8 @@ mod tests {
 
     #[test]
     fn test_download_flash_image_frame() {
-        let frame = SebootFrame::download_flash_image(0x00800000, 0x1000, 0x1000, false);
+        let frame =
+            SebootFrame::download_flash_image(0x00800000, 0x1000, 0x1000, FlashFormat::Normal);
         let data = frame.build();
         // Download flash image frame should be 24 bytes
         assert_eq!(data.len(), 24);
@@ -602,16 +802,21 @@ mod tests {
 
     #[test]
     fn test_download_flash_image_rom_flag() {
-        let frame_rom = SebootFrame::download_flash_image(0, 0, 0, true);
+        let frame_rom = SebootFrame::download_flash_image(0, 0, 0, FlashFormat::Rom);
         let data = frame_rom.build();
-        // formal = 1 for ROM
-        assert_eq!(data[20], 1);
-        assert_eq!(data[21], 0xFE); // !1
+        // The SEBOOT wire value for ROM is 2.
+        assert_eq!(data[20], 2);
+        assert_eq!(data[21], 0xFD); // !2
 
-        let frame_normal = SebootFrame::download_flash_image(0, 0, 0, false);
+        let frame_normal = SebootFrame::download_flash_image(0, 0, 0, FlashFormat::Normal);
         let data = frame_normal.build();
         assert_eq!(data[20], 0);
         assert_eq!(data[21], 0xFF); // !0
+
+        let frame_emmc = SebootFrame::download_flash_image(0, 0, 0, FlashFormat::Emmc);
+        let data = frame_emmc.build();
+        assert_eq!(data[20], 3);
+        assert_eq!(data[21], 0xFC); // !3
     }
 
     #[test]
@@ -683,9 +888,15 @@ mod tests {
 
     #[test]
     fn test_download_nv_frame() {
-        let frame = SebootFrame::download_nv(0x1000, 0x200, 0x400, true);
+        let frame = SebootFrame::download_nv(0x1000, 0x200, 0x400, NvFlag::EraseAll);
         let data = frame.build();
         assert_eq!(data[6], CommandType::DownloadNv as u8);
+        assert_eq!(data.len(), 26);
+        assert_eq!(u16::from_le_bytes([data[22], data[23]]), 1);
+
+        let maintenance =
+            SebootFrame::download_nv(0x1000, 0x200, 0x400, NvFlag::Maintenance).build();
+        assert_eq!(u16::from_le_bytes([maintenance[22], maintenance[23]]), 2);
     }
 
     #[test]
@@ -718,16 +929,14 @@ mod tests {
     #[test]
     fn test_contains_handshake_ack() {
         let mut data = vec![0x00, 0x00];
-        data.extend_from_slice(&SebootAck::HANDSHAKE_ACK[..10]);
+        data.extend_from_slice(&SebootAck::HANDSHAKE_ACK);
         data.extend_from_slice(&[0x00, 0x00]);
         assert!(contains_handshake_ack(&data));
     }
 
     #[test]
     fn test_contains_handshake_ack_at_start() {
-        let mut data = Vec::new();
-        data.extend_from_slice(&SebootAck::HANDSHAKE_ACK[..10]);
-        assert!(contains_handshake_ack(&data));
+        assert!(contains_handshake_ack(&SebootAck::HANDSHAKE_ACK));
     }
 
     #[test]
@@ -754,11 +963,12 @@ mod tests {
 
     #[test]
     fn test_seboot_ack_parse_failure() {
-        let mut data = SebootAck::HANDSHAKE_ACK;
-        data[8] = 0x00; // Change result from success to failure
+        let data = ack_frame(0xA5, 0x01);
         let ack = SebootAck::parse(&data).unwrap();
         assert!(!ack.is_success());
         assert!(!ack.is_handshake_ack());
+        assert_eq!(ack.result, 0xA5);
+        assert_eq!(ack.error_code, 0x01);
     }
 
     #[test]
@@ -787,12 +997,127 @@ mod tests {
     }
 
     #[test]
-    fn test_image_type_from_u32() {
-        assert_eq!(ImageType::from(0), ImageType::Loader);
-        assert_eq!(ImageType::from(2), ImageType::KvNv);
-        assert_eq!(ImageType::from(5), ImageType::FlashBoot);
-        assert_eq!(ImageType::from(1), ImageType::Normal);
-        // Unknown values default to Normal
-        assert_eq!(ImageType::from(999), ImageType::Normal);
+    fn test_seboot_ack_accepts_success_with_nonzero_status() {
+        let data = ack_frame(ACK_SUCCESS, 0xA5);
+        let ack = SebootAck::decode(&data).unwrap();
+        assert!(ack.is_success());
+        assert_eq!(ack.error_code, 0xA5);
+    }
+
+    #[test]
+    fn test_seboot_ack_rejects_bad_declared_length_type_complement_and_crc() {
+        let valid = SebootAck::HANDSHAKE_ACK;
+
+        assert!(matches!(
+            SebootAck::decode(&valid[..valid.len() - 1]),
+            Err(AckDecodeError::InvalidLength { actual: 11 })
+        ));
+
+        let mut bad_magic = valid;
+        bad_magic[0] = 0x00;
+        assert!(matches!(
+            SebootAck::decode(&bad_magic),
+            Err(AckDecodeError::InvalidMagic { .. })
+        ));
+
+        let mut bad_length = valid;
+        bad_length[4] = 11;
+        assert!(matches!(
+            SebootAck::decode(&bad_length),
+            Err(AckDecodeError::InvalidDeclaredLength { actual: 11 })
+        ));
+
+        let mut bad_type = valid;
+        bad_type[6] = 0xD2;
+        assert!(matches!(
+            SebootAck::decode(&bad_type),
+            Err(AckDecodeError::InvalidFrameType { actual: 0xD2 })
+        ));
+
+        let mut bad_complement = valid;
+        bad_complement[7] = 0x00;
+        assert!(matches!(
+            SebootAck::decode(&bad_complement),
+            Err(AckDecodeError::InvalidComplement { .. })
+        ));
+
+        let mut bad_crc = valid;
+        bad_crc[11] ^= 0xFF;
+        assert!(matches!(
+            SebootAck::decode(&bad_crc),
+            Err(AckDecodeError::CrcMismatch { .. })
+        ));
+        assert!(SebootAck::parse(&bad_crc).is_none());
+        assert!(!contains_handshake_ack(&bad_crc));
+    }
+
+    #[test]
+    fn test_ack_scanner_skips_corrupt_frame_and_reports_offsets() {
+        let mut corrupt = SebootAck::HANDSHAKE_ACK;
+        corrupt[10] ^= 0xFF;
+        let valid_failure = ack_frame(0xA5, 0x02);
+        let mut stream = vec![0x55, 0xAA];
+        stream.extend_from_slice(&corrupt);
+        stream.push(0xCC);
+        let expected_start = stream.len();
+        stream.extend_from_slice(&valid_failure);
+        stream.push(0x43);
+
+        let matched = find_ack(&stream).unwrap();
+        assert_eq!(matched.start, expected_start);
+        assert_eq!(matched.end, expected_start + SebootAck::FRAME_LEN);
+        assert_eq!(
+            matched
+                .ack
+                .result,
+            0xA5
+        );
+        assert_eq!(stream[matched.end], 0x43);
+    }
+
+    #[test]
+    fn test_contains_handshake_ack_scans_past_valid_failure() {
+        let mut stream = ack_frame(0xA5, 0x01).to_vec();
+        stream.extend_from_slice(&ack_frame(ACK_SUCCESS, 0xA5));
+        assert!(contains_handshake_ack(&stream));
+        let matched = find_handshake_ack(&stream).unwrap();
+        assert_eq!(matched.start, SebootAck::FRAME_LEN);
+        assert_eq!(matched.end, SebootAck::FRAME_LEN * 2);
+    }
+
+    #[test]
+    fn test_image_type_try_from_u32_is_exhaustive_and_fail_closed() {
+        let expected = [
+            ImageType::Loader,
+            ImageType::Normal,
+            ImageType::KvNv,
+            ImageType::Efuse,
+            ImageType::Otp,
+            ImageType::FlashBoot,
+            ImageType::Factory,
+            ImageType::Version,
+            ImageType::SecurityA,
+            ImageType::SecurityB,
+            ImageType::SecurityC,
+            ImageType::ProtocolA,
+            ImageType::AppsA,
+            ImageType::RadioConfig,
+            ImageType::Rom,
+            ImageType::Emmc,
+            ImageType::Database,
+            ImageType::FlashBoot3892,
+        ];
+
+        for (raw, expected) in (0_u32..=17).zip(expected) {
+            assert_eq!(ImageType::try_from(raw).unwrap(), expected);
+        }
+        assert!(matches!(
+            ImageType::try_from(18),
+            Err(Error::Unsupported(message)) if message.contains("18")
+        ));
+        assert!(matches!(
+            ImageType::try_from(999),
+            Err(Error::Unsupported(message)) if message.contains("999")
+        ));
     }
 }

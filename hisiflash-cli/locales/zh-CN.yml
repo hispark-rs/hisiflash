@@ -78,14 +78,15 @@ help.arguments_heading: "参数"
 help.options_heading: "选项"
 
 # 应用级帮助文本
-app.about: "跨平台海思芯片烧录工具 (WS63、BS2X 系列)"
-app.after_help: "环境变量:\n  HISIFLASH_PORT              默认串口\n  HISIFLASH_BAUD              默认波特率 (默认: 921600)\n  HISIFLASH_CHIP              默认芯片类型 (ws63, bs2x, bs25)\n  HISIFLASH_LANG              语言/区域设置 (en, zh-CN)\n  HISIFLASH_NON_INTERACTIVE   非交互模式 (禁用提示)\n\n更多信息请访问: https://github.com/hispark-rs/hisiflash"
+app.about: "跨平台海思芯片烧录工具"
+app.after_help: "环境变量:\n  HISIFLASH_PORT              默认串口\n  HISIFLASH_BAUD              覆盖传输波特率（未设置时由 profile 决定）\n  HISIFLASH_CHIP              默认芯片类型 (详见 --chip 帮助)\n  HISIFLASH_LANG              语言/区域设置 (en, zh-CN)\n  HISIFLASH_NON_INTERACTIVE   非交互模式 (禁用提示)\n\n更多信息请访问: https://github.com/hispark-rs/hisiflash"
 
 # 命令描述
 cmd.flash.about: "烧录 FWPKG 固件包"
 cmd.write.about: "将原始二进制文件写入 Flash"
 cmd.write_program.about: "写入单个程序二进制文件"
 cmd.erase.about: "擦除 Flash 存储器"
+cmd.read.about: "通过 LoaderBoot 读取指定范围的 Flash"
 cmd.info.about: "显示固件文件信息"
 cmd.list_ports.about: "列出可用串口"
 cmd.monitor.about: "打开串口监视器"
@@ -96,7 +97,7 @@ cmd.help.about: "打印帮助信息或指定子命令的帮助"
 arg.port.help: "使用的串口 (未指定时自动检测)"
 arg.baud.help: "数据传输波特率"
 arg.chip.help: "目标芯片型号"
-arg.chip.long_help: "目标芯片型号\n\n可选值:\n- ws63: WS63 芯片 \n- bs2x: BS2X 系列 — 共享 SEBOOT 串口路径\n- bs25: BS25 — 共享 SEBOOT 串口路径"
+arg.chip.long_help: "目标芯片型号\n\n串口配置:\n- ws63, ws53, hi2113, hi2131, hi2131c, hi3322（别名: 3322）, hi3372\n- nb17, nb17e, nb18, socmn2, sw21\n- bs20, bs20c, bs20h, bs2x, bs21, bs21a, bs21e, bs22, bs26, bs27a\n- bs25: 可识别，但 TypeSix 后端尚未实现"
 arg.lang.help: "消息语言/区域设置 (如 en, zh-CN)"
 arg.verbose.help: "详细输出级别 (-v, -vv, -vvv 逐级增加)"
 arg.quiet.help: "静默模式 (抑制非必要输出)"
@@ -106,7 +107,7 @@ arg.list_all_ports.help: "列出所有可用端口 (包括未知类型)"
 arg.config_path.help: "配置文件路径"
 
 # flash 命令选项
-arg.firmware.help: "FWPKG 固件文件路径 (省略时自动搜索)"
+arg.firmware.help: "FWPKG 固件或上下文文件 (仅 flash 命令可省略并自动搜索)"
 arg.filter.help: "仅烧录指定分区 (逗号分隔)"
 arg.late_baud.help: "延迟切换波特率 (在 LoaderBoot 之后)"
 arg.skip_verify.help: "跳过 CRC 校验"
@@ -114,16 +115,30 @@ arg.monitor.help: "烧录完成后打开串口监视器"
 arg.monitor_clean_output.help: "烧录后监视器启用输出清洗（过滤不可打印控制字符）"
 arg.monitor_raw.help: "烧录后监视器输出原始串口数据（不做控制字符过滤）"
 
+# flash/write 共用传输选项
+arg.erase_mode.help: "擦除策略：normal/0、all/1、none/2 或 maintenance/3"
+arg.packet_size.help: "YMODEM 数据包大小（字节）：1024、2048、4096 或 8192"
+arg.burn_interval.help: "Boot ROM 握手/控制间隔（毫秒，范围 1-30）"
+arg.before_reset.help: "Boot ROM 握手前强制执行芯片配置中的 AT 复位"
+arg.no_before_reset.help: "Boot ROM 握手前禁用芯片配置中的自动 AT 复位"
+arg.no_reset.help: "烧录或写入成功后不复位设备"
+arg.allow_irreversible.help: "允许写入不可逆的 OTP/eFuse 分区"
+
 # write 命令选项
 arg.loaderboot.help: "LoaderBoot 二进制文件"
 arg.bins.help: "要烧录的二进制文件 (格式: 文件:地址，可重复)"
 
 # write-program 命令选项
 arg.program.help: "程序二进制文件"
-arg.address.help: "程序烧录地址"
+arg.address.help: "Flash 起始地址（十六进制，例如 0x00800000）"
 
 # erase 命令选项
 arg.all.help: "擦除整个 Flash (需要确认)"
+
+# read 命令选项
+arg.size.help: "读取字节数（十进制或带 0x 前缀的十六进制）"
+arg.output.help: "输出文件（必须尚不存在）"
+arg.reset.help: "操作成功后复位设备（默认关闭）"
 
 # info/list-ports 命令选项
 arg.json.help: "以 JSON 格式输出到标准输出"

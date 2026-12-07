@@ -13,14 +13,17 @@
 use {
     anyhow::Result,
     clap::{
-        CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, error::ErrorKind,
-        parser::ValueSource,
+        Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+        builder::PossibleValue, error::ErrorKind, parser::ValueSource,
     },
     clap_complete::Shell,
     console::style,
     dialoguer::{Error as DialoguerError, Select, theme::ColorfulTheme},
     env_logger::Env,
-    hisiflash::{ChipFamily, Error as LibError, clear_interrupt_flag},
+    hisiflash::{
+        CHIP_PROFILES, ChipProfile, EraseMode, Error as LibError, FlashOptions, ProtocolFamily,
+        ResetPolicy, clear_interrupt_flag,
+    },
     log::debug,
     rust_i18n::t,
     std::{
@@ -28,6 +31,7 @@ use {
         io::IsTerminal,
         path::{Path, PathBuf},
         sync::OnceLock,
+        time::Duration,
     },
     thiserror::Error,
 };
@@ -83,6 +87,7 @@ use {
         flash::{cmd_erase, cmd_flash, cmd_write, cmd_write_program},
         info::{cmd_info, cmd_list_ports},
         monitor::{cmd_monitor, cmd_monitor_with_session},
+        read::cmd_read,
     },
     config::Config,
     help::{build_localized_command, detect_locale},
@@ -96,8 +101,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 ///
 /// Environment variables:
 ///   HISIFLASH_PORT              - Default serial port
-///   HISIFLASH_BAUD              - Default baud rate (default: 921600)
-///   HISIFLASH_CHIP              - Default chip type (ws63, bs2x, bs25)
+///   HISIFLASH_BAUD              - Transfer baud override (otherwise profile-specific)
+///   HISIFLASH_CHIP              - Default chip type (see --chip help)
 ///   HISIFLASH_LANG              - Language/locale (en, zh-CN)
 ///   HISIFLASH_NON_INTERACTIVE   - Non-interactive mode (disable prompts)
 #[derive(Parser)]
@@ -151,47 +156,124 @@ pub(crate) struct Cli {
     command: Commands,
 }
 
-/// Supported chip types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub(crate) enum Chip {
-    /// WS63 chip (WiFi + BLE).
-    Ws63,
-    /// BS2X series (BS21, BLE only) via shared SEBOOT serial path.
-    Bs2x,
-    /// BS25 (BLE with enhanced features) via shared SEBOOT serial path.
-    Bs25,
+/// A CLI-selectable concrete target profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Chip(&'static ChipProfile);
+
+fn cli_chip_profiles() -> impl Iterator<Item = &'static ChipProfile> {
+    CHIP_PROFILES
+        .iter()
+        .copied()
+        // Keep compatibility placeholders out of CLI choices. BS25 remains a
+        // selectable value so users receive an explicit TypeSix-backend error.
+        .filter(|profile| profile.protocol != ProtocolFamily::Unsupported)
 }
 
-impl From<Chip> for ChipFamily {
-    fn from(chip: Chip) -> Self {
-        match chip {
-            Chip::Ws63 => ChipFamily::Ws63,
-            Chip::Bs2x => ChipFamily::Bs2x,
-            Chip::Bs25 => ChipFamily::Bs25,
-        }
+impl ValueEnum for Chip {
+    fn value_variants<'a>() -> &'a [Self] {
+        static VALUES: OnceLock<Vec<Chip>> = OnceLock::new();
+        VALUES
+            .get_or_init(|| {
+                cli_chip_profiles()
+                    .map(Self)
+                    .collect()
+            })
+            .as_slice()
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        Some(
+            PossibleValue::new(self.as_cli_name()).aliases(
+                self.profile()
+                    .aliases
+                    .iter()
+                    .copied(),
+            ),
+        )
     }
 }
 
 impl Chip {
+    fn profile(self) -> &'static ChipProfile {
+        self.0
+    }
+
     fn as_cli_name(self) -> &'static str {
-        match self {
-            Self::Ws63 => "ws63",
-            Self::Bs2x => "bs2x",
-            Self::Bs25 => "bs25",
-        }
+        self.profile()
+            .name
     }
 
     fn from_config_name(name: &str) -> Option<Self> {
-        match ChipFamily::from_name(name)? {
-            ChipFamily::Ws63 => Some(Self::Ws63),
-            ChipFamily::Bs2x => Some(Self::Bs2x),
-            ChipFamily::Bs25 => Some(Self::Bs25),
-            _ => None,
-        }
+        <Self as ValueEnum>::from_str(name, true).ok()
     }
 }
 
-fn guess_chip_from_firmware_path(path: &Path) -> Option<Chip> {
+/// Transfer controls shared by flash and raw-write commands.
+// Each boolean is an independent clap flag; replacing them with enums would
+// make the derive interface less direct without reducing CLI state.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Args, Clone, Copy, Debug)]
+struct TransferArgs {
+    /// Erase policy: normal, all, none, maintenance (or 0, 1, 2, 3).
+    #[arg(
+        long = "erase-mode",
+        alias = "erasemode",
+        default_value = "normal",
+        value_parser = parse_erase_mode
+    )]
+    erase_mode: EraseMode,
+
+    /// YMODEM data packet size for non-LoaderBoot partitions.
+    #[arg(long, default_value_t = 1024, value_parser = parse_packet_size)]
+    packet_size: usize,
+
+    /// Boot ROM handshake/control interval in milliseconds (1-30).
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=30))]
+    burn_interval: u64,
+
+    /// Require the profile's AT reset before the Boot ROM handshake.
+    #[arg(long, conflicts_with = "no_before_reset")]
+    before_reset: bool,
+
+    /// Disable the profile's automatic AT reset before handshake.
+    #[arg(long, conflicts_with = "before_reset")]
+    no_before_reset: bool,
+
+    /// Do not reset the device after a successful flash/write.
+    #[arg(long)]
+    no_reset: bool,
+
+    /// Permit irreversible OTP/eFuse partition writes.
+    #[arg(long)]
+    allow_irreversible: bool,
+}
+
+impl TransferArgs {
+    fn flash_options(self) -> Result<FlashOptions> {
+        FlashOptions {
+            erase_mode: self.erase_mode,
+            packet_size: self.packet_size,
+            control_interval: Duration::from_millis(self.burn_interval),
+            before_reset: reset_policy(self.before_reset, self.no_before_reset),
+            allow_irreversible: self.allow_irreversible,
+            ..FlashOptions::default()
+        }
+        .validate()
+        .map_err(Into::into)
+    }
+}
+
+fn reset_policy(always: bool, never: bool) -> ResetPolicy {
+    if always {
+        ResetPolicy::Always
+    } else if never {
+        ResetPolicy::Never
+    } else {
+        ResetPolicy::Auto
+    }
+}
+
+fn guess_chip_from_firmware_path(path: &Path) -> Option<&'static ChipProfile> {
     let name = path
         .file_name()
         .and_then(|file_name| file_name.to_str())
@@ -203,32 +285,28 @@ fn guess_chip_from_firmware_path(path: &Path) -> Option<Chip> {
 
     let haystacks = [name.as_str(), full_path.as_str()];
 
-    if haystacks
-        .iter()
-        .any(|text| text.contains("bs25"))
-    {
-        return Some(Chip::Bs25);
-    }
-
-    if haystacks
-        .iter()
-        .any(|text| {
-            ["bs2x", "bs21", "bs21e", "bs20", "bs22"]
-                .iter()
-                .any(|needle| text.contains(needle))
+    cli_chip_profiles()
+        .filter_map(|profile| {
+            std::iter::once(profile.name)
+                .chain(
+                    profile
+                        .aliases
+                        .iter()
+                        .copied(),
+                )
+                .filter(|candidate| {
+                    haystacks
+                        .iter()
+                        .any(|text| text.contains(candidate))
+                })
+                .map(str::len)
+                .max()
+                .map(|matched_len| (profile, matched_len))
         })
-    {
-        return Some(Chip::Bs2x);
-    }
-
-    if haystacks
-        .iter()
-        .any(|text| text.contains("ws63"))
-    {
-        return Some(Chip::Ws63);
-    }
-
-    None
+        // Product names and aliases overlap (for example bs21/bs21e and
+        // hi2131/hi2131c); the most specific, longest match wins.
+        .max_by_key(|(_, matched_len)| *matched_len)
+        .map(|(profile, _)| profile)
 }
 
 fn ensure_chip_prompt_tty() -> Result<()> {
@@ -251,10 +329,9 @@ fn map_chip_prompt_error(err: DialoguerError) -> anyhow::Error {
     }
 }
 
-fn prompt_for_chip() -> Result<Chip> {
-    const CHIPS: [Chip; 3] = [Chip::Ws63, Chip::Bs2x, Chip::Bs25];
-
-    let labels: Vec<&str> = CHIPS
+fn prompt_for_chip() -> Result<&'static ChipProfile> {
+    let chips = Chip::value_variants();
+    let labels: Vec<&str> = chips
         .iter()
         .map(|chip| chip.as_cli_name())
         .collect();
@@ -266,13 +343,13 @@ fn prompt_for_chip() -> Result<Chip> {
         .map_err(map_chip_prompt_error)?;
 
     selection
-        .map(|index| CHIPS[index])
+        .map(|index| chips[index].profile())
         .ok_or_else(|| CliError::Cancelled(t!("chip.selection_cancelled").to_string()).into())
 }
 
-fn resolve_effective_chip(cli: &Cli, firmware: Option<&Path>) -> Result<Chip> {
+fn resolve_effective_chip(cli: &Cli, firmware: Option<&Path>) -> Result<&'static ChipProfile> {
     if let Some(chip) = cli.chip {
-        return Ok(chip);
+        return Ok(chip.profile());
     }
 
     if let Some(path) = firmware {
@@ -281,7 +358,7 @@ fn resolve_effective_chip(cli: &Cli, firmware: Option<&Path>) -> Result<Chip> {
                 eprintln!(
                     "{} {}",
                     style("🔎").blue(),
-                    t!("chip.inferred_from_firmware", chip = chip.as_cli_name())
+                    t!("chip.inferred_from_firmware", chip = chip.name)
                 );
             }
             return Ok(chip);
@@ -310,10 +387,10 @@ fn resolve_effective_chip(cli: &Cli, firmware: Option<&Path>) -> Result<Chip> {
 ///
 /// If the user explicitly specified `--baud`, that value is used unconditionally.
 /// Otherwise, the chip-specific recommended rate is used:
-/// - BS2X/BS25 → 460800 (CH340/CH341 adapters are unreliable at 921600)
-/// - WS63 and others → 921600 (maximum throughput)
-pub(crate) fn resolve_effective_baud(cli_baud: Option<u32>, chip: ChipFamily) -> u32 {
-    cli_baud.unwrap_or_else(|| chip.recommended_flash_baud())
+/// - BS-series profiles → 460800 (CH340/CH341 adapters can be unreliable at 921600)
+/// - WS63-protocol profiles → 921600 unless their profile says otherwise
+pub(crate) fn resolve_effective_baud(cli_baud: Option<u32>, chip: &ChipProfile) -> u32 {
+    cli_baud.unwrap_or(chip.recommended_baud)
 }
 
 #[derive(Debug, Error)]
@@ -373,7 +450,7 @@ enum Commands {
         loaderboot: Option<PathBuf>,
 
         /// Open serial monitor after flashing.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_reset")]
         monitor: bool,
 
         /// Baud rate for serial monitor (used with --monitor).
@@ -391,6 +468,9 @@ enum Commands {
         /// Show raw monitor output without control-character filtering.
         #[arg(long = "monitor-raw", conflicts_with = "monitor_clean_output")]
         monitor_raw: bool,
+
+        #[command(flatten)]
+        transfer: TransferArgs,
     },
 
     /// Write raw binary files to flash.
@@ -406,6 +486,9 @@ enum Commands {
         /// Use late baud rate change.
         #[arg(long)]
         late_baud: bool,
+
+        #[command(flatten)]
+        transfer: TransferArgs,
     },
 
     /// Write a single binary with program data.
@@ -424,6 +507,9 @@ enum Commands {
         /// Use late baud rate change.
         #[arg(long)]
         late_baud: bool,
+
+        #[command(flatten)]
+        transfer: TransferArgs,
     },
 
     /// Erase flash memory.
@@ -431,6 +517,64 @@ enum Commands {
         /// Erase entire flash (required confirmation).
         #[arg(long)]
         all: bool,
+
+        /// Require the profile's AT reset before the Boot ROM handshake.
+        #[arg(long, conflicts_with = "no_before_reset")]
+        before_reset: bool,
+
+        /// Disable the profile's automatic AT reset before handshake.
+        #[arg(long, conflicts_with = "before_reset")]
+        no_before_reset: bool,
+
+        /// Reset the device after erasing.
+        #[arg(long)]
+        reset: bool,
+
+        /// Boot ROM handshake/control interval in milliseconds (1-30).
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=30))]
+        burn_interval: u64,
+    },
+
+    /// Read a bounded flash range through a LoaderBoot image.
+    Read {
+        /// FWPKG containing LoaderBoot, or an app-only package used as context.
+        firmware: PathBuf,
+
+        /// External LoaderBoot for an app-only FWPKG.
+        #[arg(long)]
+        loaderboot: Option<PathBuf>,
+
+        /// First flash address to read.
+        #[arg(long, value_parser = parse_hex_u32)]
+        address: u32,
+
+        /// Number of bytes to read (decimal or 0x-prefixed hexadecimal).
+        #[arg(long, value_parser = parse_size_u32)]
+        size: u32,
+
+        /// Destination file; an existing file is never overwritten.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Use late baud rate change after LoaderBoot.
+        #[arg(long)]
+        late_baud: bool,
+
+        /// Require the profile's AT reset before the Boot ROM handshake.
+        #[arg(long, conflicts_with = "no_before_reset")]
+        before_reset: bool,
+
+        /// Disable the profile's automatic AT reset before handshake.
+        #[arg(long, conflicts_with = "before_reset")]
+        no_before_reset: bool,
+
+        /// Reset the device after a successful read (disabled by default).
+        #[arg(long)]
+        reset: bool,
+
+        /// Boot ROM handshake/control interval in milliseconds (1-30).
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=30))]
+        burn_interval: u64,
     },
 
     /// Show information about a firmware file.
@@ -525,6 +669,56 @@ fn parse_hex_u32(s: &str) -> Result<u32, String> {
     u32::from_str_radix(&s, 16).map_err(|e| format!("Invalid hex address: {e}"))
 }
 
+fn parse_size_u32(s: &str) -> Result<u32, String> {
+    let compact: String = s
+        .trim()
+        .chars()
+        .filter(|c| *c != '_')
+        .collect();
+    let value = compact
+        .strip_prefix("0x")
+        .or_else(|| compact.strip_prefix("0X"));
+    let size = match value {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => compact.parse::<u32>(),
+    }
+    .map_err(|error| format!("Invalid size: {error}"))?;
+    if size == 0 {
+        Err("Invalid size: value must be greater than zero".into())
+    } else {
+        Ok(size)
+    }
+}
+
+fn parse_erase_mode(value: &str) -> Result<EraseMode, String> {
+    match value
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "normal" | "0" => Ok(EraseMode::Normal),
+        "all" | "erase-all" | "1" => Ok(EraseMode::EraseAll),
+        "none" | "no-erase" | "2" => Ok(EraseMode::NoErase),
+        "maintenance" | "3" => Ok(EraseMode::Maintenance),
+        _ => Err(format!(
+            "Invalid erase mode '{value}'; expected normal/all/none/maintenance or 0/1/2/3"
+        )),
+    }
+}
+
+fn parse_packet_size(value: &str) -> Result<usize, String> {
+    let size = value
+        .parse::<usize>()
+        .map_err(|error| format!("Invalid packet size: {error}"))?;
+    if hisiflash::SUPPORTED_PACKET_SIZES.contains(&size) {
+        Ok(size)
+    } else {
+        Err(format!(
+            "Invalid packet size {size}; expected 1024, 2048, 4096, or 8192"
+        ))
+    }
+}
+
 fn main() {
     match run() {
         Ok(()) => {},
@@ -580,6 +774,27 @@ fn run() -> Result<()> {
     }
 }
 
+fn print_localized_help_for_args(raw_args: &[String]) -> Result<()> {
+    let localized = build_localized_command();
+    match localized.try_get_matches_from(raw_args.to_owned()) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            error.print()?;
+        },
+        _ => {
+            // Preserve the historical behavior for a missing subcommand: show
+            // top-level help and treat it as a successful informational request.
+            let mut app = build_localized_command();
+            app.print_help()?;
+        },
+    }
+    Ok(())
+}
+
 /// Parse arguments and handle help/version manually.
 ///
 /// This approach allows clap's `#[arg(env = "...")]` to work normally,
@@ -606,8 +821,7 @@ fn run_with_args(raw_args: &[String]) -> Result<()> {
                 ErrorKind::DisplayHelp
                 | ErrorKind::MissingSubcommand
                 | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                    let mut app = build_localized_command();
-                    let _ = app.print_help();
+                    print_localized_help_for_args(raw_args)?;
                     return Ok(());
                 },
                 _ => return Err(CliError::Usage(err.to_string()).into()),
@@ -684,9 +898,17 @@ fn run_with_args(raw_args: &[String]) -> Result<()> {
             monitor_port,
             monitor_clean_output,
             monitor_raw,
+            transfer,
         } => {
             let firmware = resolve_firmware(firmware.as_ref(), cli.non_interactive, cli.quiet)?;
             let chip = resolve_effective_chip(&cli, Some(&firmware))?;
+            let flash_options = transfer.flash_options()?;
+            if *monitor && transfer.no_reset {
+                return Err(CliError::Usage(
+                    "--monitor requires the default post-flash reset; remove --no-reset".into(),
+                )
+                .into());
+            }
             // When `--monitor` is requested without an explicit
             // `--monitor-port`, hand the flasher's still-open serial handle
             // straight over to the monitor. This both avoids a second
@@ -703,7 +925,9 @@ fn run_with_args(raw_args: &[String]) -> Result<()> {
                 *late_baud,
                 *skip_verify,
                 loaderboot.as_ref(),
-                chip.into(),
+                chip,
+                flash_options,
+                !transfer.no_reset,
                 want_handoff,
             )?;
             if *monitor {
@@ -763,15 +987,26 @@ fn run_with_args(raw_args: &[String]) -> Result<()> {
             loaderboot,
             bins,
             late_baud,
+            transfer,
         } => {
             let chip = resolve_effective_chip(&cli, None)?;
-            cmd_write(&cli, &mut config, loaderboot, bins, *late_baud, chip.into())?;
+            cmd_write(
+                &cli,
+                &mut config,
+                loaderboot,
+                bins,
+                *late_baud,
+                chip,
+                transfer.flash_options()?,
+                !transfer.no_reset,
+            )?;
         },
         Commands::WriteProgram {
             loaderboot,
             program,
             address,
             late_baud,
+            transfer,
         } => {
             let chip = resolve_effective_chip(&cli, None)?;
             cmd_write_program(
@@ -781,12 +1016,57 @@ fn run_with_args(raw_args: &[String]) -> Result<()> {
                 program.clone(),
                 *address,
                 *late_baud,
-                chip.into(),
+                chip,
+                transfer.flash_options()?,
+                !transfer.no_reset,
             )?;
         },
-        Commands::Erase { all } => {
+        Commands::Erase {
+            all,
+            before_reset,
+            no_before_reset,
+            reset,
+            burn_interval,
+        } => {
             let chip = resolve_effective_chip(&cli, None)?;
-            cmd_erase(&cli, &mut config, *all, chip.into())?;
+            let options = FlashOptions {
+                control_interval: Duration::from_millis(*burn_interval),
+                before_reset: reset_policy(*before_reset, *no_before_reset),
+                ..FlashOptions::default()
+            };
+            cmd_erase(&cli, &mut config, *all, chip, options, *reset)?;
+        },
+        Commands::Read {
+            firmware,
+            loaderboot,
+            address,
+            size,
+            output,
+            late_baud,
+            before_reset,
+            no_before_reset,
+            reset,
+            burn_interval,
+        } => {
+            let chip = resolve_effective_chip(&cli, Some(firmware))?;
+            let options = FlashOptions {
+                control_interval: Duration::from_millis(*burn_interval),
+                before_reset: reset_policy(*before_reset, *no_before_reset),
+                ..FlashOptions::default()
+            };
+            cmd_read(
+                &cli,
+                &mut config,
+                firmware,
+                loaderboot.as_ref(),
+                *address,
+                *size,
+                output,
+                *late_baud,
+                chip,
+                options,
+                *reset,
+            )?;
         },
         Commands::Info { firmware, json } => {
             if *json {
@@ -877,7 +1157,10 @@ fn apply_config_defaults(cli: &mut Cli, matches: &clap::ArgMatches, config: &Con
                     t!(
                         "error.invalid_config_chip",
                         chip = config_chip_name,
-                        supported = "ws63, bs2x, bs25"
+                        supported = cli_chip_profiles()
+                            .map(|profile| profile.name)
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )
                     .to_string(),
                 )
@@ -1181,6 +1464,7 @@ mod cli_tests {
             monitor_port,
             monitor_clean_output,
             monitor_raw,
+            ..
         } = cli.command
         {
             assert_eq!(
@@ -1205,6 +1489,107 @@ mod cli_tests {
     }
 
     #[test]
+    fn test_cli_parse_transfer_defaults() {
+        let cli = Cli::try_parse_from(["hisiflash", "flash", "fw.fwpkg"]).unwrap();
+        let Commands::Flash { transfer, .. } = cli.command else {
+            panic!("Expected Flash command");
+        };
+
+        assert_eq!(transfer.erase_mode, EraseMode::Normal);
+        assert_eq!(transfer.packet_size, 1024);
+        assert_eq!(transfer.burn_interval, 10);
+        assert!(!transfer.before_reset);
+        assert!(!transfer.no_before_reset);
+        assert!(!transfer.no_reset);
+        assert!(!transfer.allow_irreversible);
+
+        let options = transfer
+            .flash_options()
+            .unwrap();
+        assert_eq!(options.before_reset, ResetPolicy::Auto);
+        assert_eq!(options.control_interval, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn test_cli_parse_transfer_options_and_numeric_erase_alias() {
+        let cli = Cli::try_parse_from([
+            "hisiflash",
+            "flash",
+            "fw.fwpkg",
+            "--erasemode",
+            "2",
+            "--packet-size",
+            "4096",
+            "--burn-interval",
+            "30",
+            "--before-reset",
+            "--no-reset",
+            "--allow-irreversible",
+        ])
+        .unwrap();
+        let Commands::Flash { transfer, .. } = cli.command else {
+            panic!("Expected Flash command");
+        };
+
+        assert_eq!(transfer.erase_mode, EraseMode::NoErase);
+        assert_eq!(transfer.packet_size, 4096);
+        assert_eq!(transfer.burn_interval, 30);
+        assert!(transfer.no_reset);
+        assert!(transfer.allow_irreversible);
+
+        let options = transfer
+            .flash_options()
+            .unwrap();
+        assert_eq!(options.before_reset, ResetPolicy::Always);
+        assert_eq!(options.erase_mode, EraseMode::NoErase);
+        assert_eq!(options.packet_size, 4096);
+        assert_eq!(options.control_interval, Duration::from_millis(30));
+        assert!(options.allow_irreversible);
+    }
+
+    #[test]
+    fn test_cli_rejects_invalid_transfer_values() {
+        for args in [
+            vec!["hisiflash", "flash", "fw.fwpkg", "--erase-mode", "invalid"],
+            vec!["hisiflash", "flash", "fw.fwpkg", "--packet-size", "1000"],
+            vec!["hisiflash", "flash", "fw.fwpkg", "--burn-interval", "0"],
+            vec!["hisiflash", "flash", "fw.fwpkg", "--burn-interval", "31"],
+        ] {
+            let error = Cli::try_parse_from(args)
+                .err()
+                .expect("invalid transfer value must fail parsing");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+    }
+
+    #[test]
+    fn test_cli_rejects_transfer_reset_conflicts() {
+        let before_reset_error = Cli::try_parse_from([
+            "hisiflash",
+            "write",
+            "--loaderboot",
+            "lb.bin",
+            "--before-reset",
+            "--no-before-reset",
+        ])
+        .err()
+        .expect("opposite pre-reset policies must conflict");
+        assert_eq!(
+            before_reset_error.kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        let monitor_error =
+            Cli::try_parse_from(["hisiflash", "flash", "fw.fwpkg", "--monitor", "--no-reset"])
+                .err()
+                .expect("post-flash monitor requires reset");
+        assert_eq!(
+            monitor_error.kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
     fn test_cli_parse_write() {
         let cli = Cli::try_parse_from([
             "hisiflash",
@@ -1219,6 +1604,7 @@ mod cli_tests {
             loaderboot,
             bins,
             late_baud,
+            ..
         } = cli.command
         {
             assert_eq!(
@@ -1260,11 +1646,150 @@ mod cli_tests {
     #[test]
     fn test_cli_parse_erase() {
         let cli = Cli::try_parse_from(["hisiflash", "erase", "--all"]).unwrap();
-        if let Commands::Erase { all } = cli.command {
+        if let Commands::Erase { all, .. } = cli.command {
             assert!(all);
         } else {
             panic!("Expected Erase command");
         }
+    }
+
+    #[test]
+    fn test_cli_parse_read_with_all_options() {
+        let cli = Cli::try_parse_from([
+            "hisiflash",
+            "read",
+            "context.fwpkg",
+            "--loaderboot",
+            "loaderboot.bin",
+            "--address",
+            "0x00_80_00_00",
+            "--size",
+            "0x2_000",
+            "--output",
+            "dump.bin",
+            "--late-baud",
+            "--before-reset",
+            "--reset",
+            "--burn-interval",
+            "30",
+        ])
+        .unwrap();
+
+        let Commands::Read {
+            firmware,
+            loaderboot,
+            address,
+            size,
+            output,
+            late_baud,
+            before_reset,
+            no_before_reset,
+            reset,
+            burn_interval,
+        } = cli.command
+        else {
+            panic!("Expected Read command");
+        };
+        assert_eq!(firmware, PathBuf::from("context.fwpkg"));
+        assert_eq!(loaderboot, Some(PathBuf::from("loaderboot.bin")));
+        assert_eq!(address, 0x0080_0000);
+        assert_eq!(size, 0x2000);
+        assert_eq!(output, PathBuf::from("dump.bin"));
+        assert!(late_baud);
+        assert!(before_reset);
+        assert!(!no_before_reset);
+        assert!(reset);
+        assert_eq!(burn_interval, 30);
+    }
+
+    #[test]
+    fn test_cli_parse_read_defaults_and_decimal_size() {
+        let cli = Cli::try_parse_from([
+            "hisiflash",
+            "read",
+            "context.fwpkg",
+            "--address",
+            "0x1000",
+            "--size",
+            "4096",
+            "--output",
+            "dump.bin",
+        ])
+        .unwrap();
+
+        let Commands::Read {
+            size,
+            loaderboot,
+            late_baud,
+            before_reset,
+            no_before_reset,
+            reset,
+            burn_interval,
+            ..
+        } = cli.command
+        else {
+            panic!("Expected Read command");
+        };
+        assert_eq!(size, 4096);
+        assert!(loaderboot.is_none());
+        assert!(!late_baud);
+        assert!(!before_reset);
+        assert!(!no_before_reset);
+        assert!(!reset);
+        assert_eq!(burn_interval, 10);
+    }
+
+    #[test]
+    fn test_cli_rejects_invalid_read_arguments_and_reset_conflict() {
+        for size in ["0", "0x0", "4294967296"] {
+            let error = Cli::try_parse_from([
+                "hisiflash",
+                "read",
+                "context.fwpkg",
+                "--address",
+                "0x1000",
+                "--size",
+                size,
+                "--output",
+                "dump.bin",
+            ])
+            .err()
+            .expect("invalid read size must fail parsing");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        let conflict = Cli::try_parse_from([
+            "hisiflash",
+            "read",
+            "context.fwpkg",
+            "--address",
+            "0x1000",
+            "--size",
+            "128",
+            "--output",
+            "dump.bin",
+            "--before-reset",
+            "--no-before-reset",
+        ])
+        .err()
+        .expect("opposite read pre-reset policies must conflict");
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let missing_output = Cli::try_parse_from([
+            "hisiflash",
+            "read",
+            "context.fwpkg",
+            "--address",
+            "0x1000",
+            "--size",
+            "128",
+        ])
+        .err()
+        .expect("read output is required");
+        assert_eq!(
+            missing_output.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
@@ -1434,6 +1959,11 @@ mod cli_tests {
         );
         assert_eq!(cli.baud, Some(115200));
         assert_eq!(
+            cli.chip
+                .map(Chip::as_cli_name),
+            Some("bs2x")
+        );
+        assert_eq!(
             cli.lang
                 .as_deref(),
             Some("zh-CN")
@@ -1443,6 +1973,57 @@ mod cli_tests {
         assert!(cli.non_interactive);
         assert!(cli.confirm_port);
         assert!(cli.list_all_ports);
+    }
+
+    #[test]
+    fn test_cli_accepts_exact_product_profile() {
+        let cli = Cli::try_parse_from([
+            "hisiflash",
+            "--chip",
+            "hi2131c",
+            "--non-interactive",
+            "list-ports",
+        ])
+        .unwrap();
+        let chip = cli
+            .chip
+            .unwrap();
+        assert_eq!(chip.as_cli_name(), "hi2131c");
+        assert_eq!(
+            chip.profile()
+                .at_reset
+                .unwrap()
+                .command,
+            "at+reset"
+        );
+        assert_eq!(
+            chip.profile()
+                .at_reset
+                .unwrap()
+                .baud_rate,
+            9_600
+        );
+
+        let alias = Cli::try_parse_from([
+            "hisiflash",
+            "--chip",
+            "3322",
+            "--non-interactive",
+            "list-ports",
+        ])
+        .unwrap()
+        .chip
+        .unwrap();
+        assert_eq!(alias.as_cli_name(), "hi3322");
+        assert_eq!(
+            alias
+                .profile()
+                .at_reset,
+            Some(hisiflash::AtResetProfile {
+                command: "AT^RST",
+                baud_rate: 750_000,
+            })
+        );
     }
 
     #[test]
@@ -1520,7 +2101,11 @@ mod cli_tests {
         apply_config_defaults(&mut cli, &matches, &config).unwrap();
 
         assert_eq!(cli.baud, Some(115200));
-        assert_eq!(cli.chip, Some(Chip::Ws63));
+        assert_eq!(
+            cli.chip
+                .map(Chip::as_cli_name),
+            Some("ws63")
+        );
 
         if let Commands::Flash {
             late_baud,
@@ -1579,13 +2164,25 @@ mod cli_tests {
         let chip = guess_chip_from_firmware_path(Path::new(
             "output/bs21e/fwpkg/standard-bs21e-1100e/bs21e_all_in_one.fwpkg",
         ));
-        assert_eq!(chip, Some(Chip::Bs2x));
+        assert_eq!(chip.map(|profile| profile.name), Some("bs21e"));
     }
 
     #[test]
     fn test_guess_chip_from_firmware_path_bs25() {
         let chip = guess_chip_from_firmware_path(Path::new("firmware/bs25_release.fwpkg"));
-        assert_eq!(chip, Some(Chip::Bs25));
+        assert_eq!(chip.map(|profile| profile.name), Some("bs25"));
+    }
+
+    #[test]
+    fn test_guess_chip_from_firmware_path_uses_profile_aliases() {
+        let chip = guess_chip_from_firmware_path(Path::new("firmware/3322_release.fwpkg"));
+        assert_eq!(chip.map(|profile| profile.name), Some("hi3322"));
+    }
+
+    #[test]
+    fn test_guess_chip_from_firmware_path_prefers_longest_profile_name() {
+        let chip = guess_chip_from_firmware_path(Path::new("firmware/hi2131c_hi2131.fwpkg"));
+        assert_eq!(chip.map(|profile| profile.name), Some("hi2131c"));
     }
 
     #[test]
@@ -1598,7 +2195,13 @@ mod cli_tests {
     fn test_resolve_effective_chip_from_firmware_name() {
         let cli = Cli::try_parse_from(["hisiflash", "flash", "bs21e_all_in_one.fwpkg"]).unwrap();
         let chip = resolve_effective_chip(&cli, Some(Path::new("bs21e_all_in_one.fwpkg"))).unwrap();
-        assert_eq!(chip, Chip::Bs2x);
+        assert_eq!(chip.name, "bs21e");
+        assert_eq!(
+            chip.at_reset
+                .unwrap()
+                .command,
+            "AT+REBOOT"
+        );
     }
 
     #[test]
@@ -1708,14 +2311,61 @@ mod cli_tests {
         assert_eq!(parse_hex_u32("0").unwrap(), 0);
     }
 
-    // ---- Chip conversion ----
+    // ---- Concrete chip profiles ----
 
     #[test]
-    fn test_chip_to_chip_family() {
-        use hisiflash::ChipFamily;
-        assert_eq!(ChipFamily::from(Chip::Ws63), ChipFamily::Ws63);
-        assert_eq!(ChipFamily::from(Chip::Bs2x), ChipFamily::Bs2x);
-        assert_eq!(ChipFamily::from(Chip::Bs25), ChipFamily::Bs25);
+    fn test_cli_chip_values_follow_concrete_profile_registry() {
+        let names: Vec<_> = Chip::value_variants()
+            .iter()
+            .map(|chip| chip.as_cli_name())
+            .collect();
+        for expected in [
+            "ws63", "ws53", "hi2131", "hi2131c", "hi3322", "hi3372", "nb17", "bs2x", "bs21",
+            "bs21e", "bs27a", "bs25",
+        ] {
+            assert!(names.contains(&expected), "missing CLI profile {expected}");
+        }
+        assert!(!names.contains(&"generic"));
+        assert!(!names.contains(&"sw39"));
+    }
+
+    #[test]
+    fn test_config_chip_keeps_exact_profile() {
+        let chip = Chip::from_config_name("BS21").unwrap();
+        assert_eq!(chip.as_cli_name(), "bs21");
+        assert_eq!(
+            chip.profile()
+                .at_reset
+                .unwrap()
+                .command,
+            "AT+REBOOT"
+        );
+        assert_eq!(
+            Chip::from_config_name("bs2x")
+                .unwrap()
+                .profile()
+                .at_reset,
+            None
+        );
+        assert_eq!(
+            Chip::from_config_name("3322")
+                .unwrap()
+                .as_cli_name(),
+            "hi3322"
+        );
+    }
+
+    #[test]
+    fn test_profile_recommended_baud_and_explicit_override() {
+        let bs21 = Chip::from_config_name("bs21")
+            .unwrap()
+            .profile();
+        let ws53 = Chip::from_config_name("ws53")
+            .unwrap()
+            .profile();
+        assert_eq!(resolve_effective_baud(None, bs21), 460_800);
+        assert_eq!(resolve_effective_baud(None, ws53), 921_600);
+        assert_eq!(resolve_effective_baud(Some(115_200), bs21), 115_200);
     }
 
     // ---- partition_type_str ----
@@ -1778,10 +2428,27 @@ mod cli_tests {
         assert!(subcmd_names.contains(&"flash".to_string()));
         assert!(subcmd_names.contains(&"write".to_string()));
         assert!(subcmd_names.contains(&"erase".to_string()));
+        assert!(subcmd_names.contains(&"read".to_string()));
         assert!(subcmd_names.contains(&"info".to_string()));
         assert!(subcmd_names.contains(&"list-ports".to_string()));
         assert!(subcmd_names.contains(&"monitor".to_string()));
         assert!(subcmd_names.contains(&"completions".to_string()));
+    }
+
+    #[test]
+    fn test_chip_long_help_lists_exact_profiles_and_bs25_status() {
+        let mut cmd = localized_cmd("en");
+        let help = render_long_help(&mut cmd);
+        assert!(
+            help.contains("hi2131c"),
+            "exact WS profile missing:\n{help}"
+        );
+        assert!(help.contains("hi3322"), "LUOFU profile missing:\n{help}");
+        assert!(help.contains("bs27a"), "exact BS profile missing:\n{help}");
+        assert!(
+            help.contains("TypeSix backend is not implemented"),
+            "BS25 availability is misleading:\n{help}"
+        );
     }
 
     #[test]
@@ -1867,6 +2534,10 @@ mod cli_tests {
             "list-ports description not localized:\n{help}"
         );
         assert!(
+            help.contains("通过 LoaderBoot 读取指定范围的 Flash"),
+            "read description not localized:\n{help}"
+        );
+        assert!(
             help.contains("打印帮助信息或指定子命令的帮助"),
             "help description not localized:\n{help}"
         );
@@ -1931,12 +2602,69 @@ mod cli_tests {
             "flash about not localized:\n{help}"
         );
         assert!(
-            help.contains("FWPKG 固件文件路径"),
+            help.contains("FWPKG 固件或上下文文件"),
             "firmware arg not localized:\n{help}"
         );
         assert!(
             help.contains("仅烧录指定分区"),
             "filter arg not localized:\n{help}"
+        );
+    }
+
+    #[test]
+    fn test_subcmd_help_flash_transfer_options_zh_cn() {
+        let mut app = localized_cmd("zh-CN");
+        let mut sub = get_subcmd(&mut app, "flash");
+        let help = render_long_help(&mut sub);
+        for expected in [
+            "--erase-mode",
+            "擦除策略",
+            "--packet-size",
+            "YMODEM 数据包大小",
+            "--burn-interval",
+            "握手/控制间隔",
+            "--before-reset",
+            "AT 复位",
+            "--no-reset",
+            "烧录或写入成功后不复位设备",
+            "--allow-irreversible",
+            "OTP/eFuse",
+        ] {
+            assert!(
+                help.contains(expected),
+                "flash transfer help missing '{expected}':\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_subcmd_help_read_zh_cn_localized() {
+        let mut app = localized_cmd("zh-CN");
+        let mut sub = get_subcmd(&mut app, "read");
+        let help = render_long_help(&mut sub);
+        for expected in [
+            "通过 LoaderBoot 读取指定范围的 Flash",
+            "FWPKG 固件或上下文文件",
+            "Flash 起始地址",
+            "读取字节数",
+            "输出文件",
+            "--before-reset",
+            "--no-before-reset",
+            "--reset",
+            "--burn-interval",
+        ] {
+            assert!(
+                help.contains(expected),
+                "read help missing localized text '{expected}':\n{help}"
+            );
+        }
+        assert!(
+            !help.contains("Read a bounded flash range"),
+            "English read description leaked into zh-CN help:\n{help}"
+        );
+        assert!(
+            !help.contains("Destination file"),
+            "English output description leaked into zh-CN help:\n{help}"
         );
     }
 
@@ -2102,6 +2830,7 @@ mod cli_tests {
             ("write", "写入"),
             ("write-program", "写入"),
             ("erase", "擦除"),
+            ("read", "读取"),
             ("info", "显示"),
             ("list-ports", "列出"),
             ("monitor", "监视器"),

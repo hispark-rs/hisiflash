@@ -36,15 +36,21 @@ use {
     crate::{
         CancelContext,
         error::{Error, Result},
-        image::fwpkg::Fwpkg,
+        image::fwpkg::{Fwpkg, FwpkgBinInfo, PartitionType},
         port::Port,
-        protocol::ymodem::{YmodemConfig, YmodemTransfer},
-        target::ws63::protocol::{
-            CommandFrame, DEFAULT_BAUD, HANDSHAKE_ACK_FRAME_LEN, find_handshake_ack,
+        protocol::{
+            seboot::{SebootAck, SebootFrame, find_ack},
+            ymodem::{YmodemConfig, YmodemReceiveConfig, YmodemReceiver, YmodemTransfer},
         },
+        target::ws63::{
+            image_plan::{EraseMode, ImageCommandPlan, PlannedPartition, plan_partitions},
+            protocol::DEFAULT_BAUD,
+        },
+        target::{AtResetProfile, FlashOptions, ResetPolicy},
     },
     log::{debug, info, trace, warn},
     std::{
+        io::Write,
         thread,
         time::{Duration, Instant},
     },
@@ -54,6 +60,7 @@ use {
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Per-read timeout while polling for the Boot ROM handshake response.
+#[cfg(test)]
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Delay after changing baud rate.
@@ -73,18 +80,18 @@ const MAGIC_TIMEOUT: Duration = Duration::from_secs(10);
 /// before emitting the next SEBOOT ACK.
 const POST_TRANSFER_MAGIC_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Per-attempt ACK wait used when a read-only command can safely be resent.
+const COMMAND_ACK_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Delay between connection retry attempts.
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// AT command used to request a software reset from a running WS63 firmware.
+#[cfg(test)]
 const AT_RESET_COMMAND: &[u8] = b"AT+RST\r\n";
 
-/// Retry the best-effort AT reset while the Boot ROM handshake is still pending.
-///
-/// The reference burner interleaves an AT reset roughly once per second with
-/// continuous handshake frames. This covers commands lost in application log
-/// traffic without pausing the narrow Boot ROM handshake window after reset.
-const AT_RESET_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Number of handshake attempts between best-effort AT reset retries.
+const AT_RESET_HANDSHAKE_INTERVAL: usize = 100;
 
 /// Maximum number of connection attempts.
 const MAX_CONNECT_ATTEMPTS: usize = 7;
@@ -111,6 +118,7 @@ fn is_interrupted_error(e: &Error) -> bool {
                     .to_ascii_lowercase()
                     .contains("interrupted")
         },
+        #[cfg(feature = "native")]
         Error::Serial(serial) => {
             matches!(
                 serial.kind(),
@@ -141,6 +149,12 @@ fn sleep_interruptible(cancel: &CancelContext, total: Duration) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FwpkgCrcPolicy {
+    Verify,
+    Skip,
+}
+
 /// WS63 flasher.
 ///
 /// Generic over the port type `P`, which must implement the `Port` trait.
@@ -153,12 +167,18 @@ pub struct Ws63Flasher<P: Port> {
     finish_without_c: bool,
     prefetched_magic_bytes: Vec<u8>,
     prefetched_ymodem_bytes: Vec<u8>,
-    at_reset_before_connect: bool,
+    at_reset: Option<AtResetProfile>,
+    erase_mode: EraseMode,
+    packet_size: usize,
+    control_interval: Duration,
+    fwpkg_crc_policy: FwpkgCrcPolicy,
+    allow_irreversible: bool,
     verbose: u8,
     cancel: CancelContext,
 }
 
 // Implementation for any Port type
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 impl<P: Port> Ws63Flasher<P> {
     /// Create a new WS63 flasher with an existing port.
     ///
@@ -179,7 +199,15 @@ impl<P: Port> Ws63Flasher<P> {
             finish_without_c: true,
             prefetched_magic_bytes: Vec::new(),
             prefetched_ymodem_bytes: Vec::new(),
-            at_reset_before_connect: true,
+            at_reset: Some(AtResetProfile {
+                command: "AT+RST",
+                baud_rate: DEFAULT_BAUD,
+            }),
+            erase_mode: EraseMode::Normal,
+            packet_size: 1024,
+            control_interval: Duration::from_millis(10),
+            fwpkg_crc_policy: FwpkgCrcPolicy::Verify,
+            allow_irreversible: false,
             verbose: 0,
             cancel: CancelContext::none(),
         }
@@ -213,7 +241,15 @@ impl<P: Port> Ws63Flasher<P> {
             finish_without_c: true,
             prefetched_magic_bytes: Vec::new(),
             prefetched_ymodem_bytes: Vec::new(),
-            at_reset_before_connect: true,
+            at_reset: Some(AtResetProfile {
+                command: "AT+RST",
+                baud_rate: DEFAULT_BAUD,
+            }),
+            erase_mode: EraseMode::Normal,
+            packet_size: 1024,
+            control_interval: Duration::from_millis(10),
+            fwpkg_crc_policy: FwpkgCrcPolicy::Verify,
+            allow_irreversible: false,
             verbose: 0,
             cancel,
         }
@@ -243,10 +279,49 @@ impl<P: Port> Ws63Flasher<P> {
     /// starting the normal SEBOOT handshake. A regular serial error is logged
     /// and ignored so devices without AT support can still be reset manually.
     /// Cancellation and interrupted I/O are still propagated immediately.
+    #[cfg(test)]
     #[must_use]
     pub fn with_at_reset(mut self, enabled: bool) -> Self {
-        self.at_reset_before_connect = enabled;
+        self.at_reset = enabled.then_some(AtResetProfile {
+            command: "AT+RST",
+            baud_rate: DEFAULT_BAUD,
+        });
         self
+    }
+
+    /// Set the chip-specific AT reset command and baud rate.
+    #[must_use]
+    pub fn with_at_reset_profile(mut self, profile: Option<AtResetProfile>) -> Self {
+        self.at_reset = profile;
+        self
+    }
+
+    /// Apply validated runtime options.
+    pub fn configure(&mut self, options: FlashOptions) -> Result<()> {
+        let options = options.validate()?;
+        match options.before_reset {
+            ResetPolicy::Always
+                if self
+                    .at_reset
+                    .is_none() =>
+            {
+                return Err(Error::Unsupported(
+                    "the selected chip profile has no safe AT reset command".into(),
+                ));
+            },
+            ResetPolicy::Auto | ResetPolicy::Always => {},
+            ResetPolicy::Never => self.at_reset = None,
+        }
+        self.erase_mode = options.erase_mode;
+        self.packet_size = options.packet_size;
+        self.control_interval = options.control_interval;
+        self.fwpkg_crc_policy = if options.verify_fwpkg_crc {
+            FwpkgCrcPolicy::Verify
+        } else {
+            FwpkgCrcPolicy::Skip
+        };
+        self.allow_irreversible = options.allow_irreversible;
+        Ok(())
     }
 
     /// Set verbose output level.
@@ -266,8 +341,11 @@ impl<P: Port> Ws63Flasher<P> {
             self.port
                 .name()
         );
-        if self.at_reset_before_connect {
-            info!("Trying AT+RST before the Boot ROM handshake.");
+        if let Some(profile) = self.at_reset {
+            info!(
+                "Trying {} at {} baud before the Boot ROM handshake.",
+                profile.command, profile.baud_rate
+            );
         }
         info!("If needed, reset the device manually to enter download mode.");
 
@@ -279,7 +357,10 @@ impl<P: Port> Ws63Flasher<P> {
                 info!("Connection attempt {attempt}/{MAX_CONNECT_ATTEMPTS}");
             }
 
-            match self.try_connect(self.at_reset_before_connect) {
+            match self.try_connect(
+                self.at_reset
+                    .is_some(),
+            ) {
                 Ok(()) => {
                     return Ok(());
                 },
@@ -310,13 +391,14 @@ impl<P: Port> Ws63Flasher<P> {
         let original_timeout = self
             .port
             .timeout();
-        if original_timeout != HANDSHAKE_READ_TIMEOUT {
+        let handshake_read_timeout = self.control_interval;
+        if original_timeout != handshake_read_timeout {
             self.port
-                .set_timeout(HANDSHAKE_READ_TIMEOUT)?;
+                .set_timeout(handshake_read_timeout)?;
         }
 
         let result = self.try_connect_inner(try_at_reset);
-        let restore_result = if original_timeout != HANDSHAKE_READ_TIMEOUT {
+        let restore_result = if original_timeout != handshake_read_timeout {
             self.port
                 .set_timeout(original_timeout)
         } else {
@@ -344,21 +426,22 @@ impl<P: Port> Ws63Flasher<P> {
         if try_at_reset {
             self.try_at_reset_before_connect()?;
         }
-        let mut last_at_reset = Instant::now();
-
         let start = Instant::now();
-        let handshake_frame = CommandFrame::handshake(self.handshake_baud());
+        let handshake_frame = SebootFrame::handshake(self.handshake_baud());
         let handshake_data = handshake_frame.build();
-        let mut handshake_response = Vec::with_capacity(HANDSHAKE_ACK_FRAME_LEN);
+        let mut handshake_response = Vec::with_capacity(SebootAck::FRAME_LEN);
+        let mut handshake_count = 0usize;
 
         // Send handshake frames repeatedly until we get a response
         while start.elapsed() < HANDSHAKE_TIMEOUT {
             self.cancel
                 .check()?;
 
-            if try_at_reset && last_at_reset.elapsed() >= AT_RESET_RETRY_INTERVAL {
+            if try_at_reset
+                && handshake_count > 0
+                && handshake_count % AT_RESET_HANDSHAKE_INTERVAL == 0
+            {
                 self.try_at_reset_before_connect()?;
-                last_at_reset = Instant::now();
             }
 
             // Send handshake
@@ -379,9 +462,9 @@ impl<P: Port> Ws63Flasher<P> {
                     return Err(Error::Io(e));
                 }
             }
+            handshake_count += 1;
 
-            // Small delay
-            sleep_interruptible(&self.cancel, Duration::from_millis(10))?;
+            sleep_interruptible(&self.cancel, self.control_interval)?;
 
             // Check for response
             let mut buf = [0u8; 256];
@@ -392,9 +475,25 @@ impl<P: Port> Ws63Flasher<P> {
                 Ok(n) if n > 0 => {
                     trace!("Received {n} bytes");
                     handshake_response.extend_from_slice(&buf[..n]);
-                    if let Some((_, frame_end)) = find_handshake_ack(&handshake_response) {
+                    while let Some(matched) = find_ack(&handshake_response) {
+                        if !matched
+                            .ack
+                            .is_success()
+                        {
+                            trace!(
+                                "Boot ROM rejected handshake with result 0x{:02X}, status 0x{:02X}",
+                                matched
+                                    .ack
+                                    .result,
+                                matched
+                                    .ack
+                                    .error_code
+                            );
+                            handshake_response.drain(..matched.end);
+                            continue;
+                        }
                         self.prefetched_ymodem_bytes
-                            .extend_from_slice(&handshake_response[frame_end..]);
+                            .extend_from_slice(&handshake_response[matched.end..]);
                         info!("Handshake successful!");
 
                         // Change baud rate if not in late mode
@@ -409,7 +508,7 @@ impl<P: Port> Ws63Flasher<P> {
 
                     // Keep only enough trailing bytes to match an ACK split
                     // across consecutive serial reads.
-                    let keep = HANDSHAKE_ACK_FRAME_LEN.saturating_sub(1);
+                    let keep = SebootAck::FRAME_LEN.saturating_sub(1);
                     if handshake_response.len() > keep {
                         let discard = handshake_response.len() - keep;
                         handshake_response.drain(..discard);
@@ -437,49 +536,86 @@ impl<P: Port> Ws63Flasher<P> {
         self.cancel
             .check()?;
 
+        let Some(profile) = self.at_reset else {
+            return Ok(());
+        };
+
         if self
             .port
             .baud_rate()
-            != DEFAULT_BAUD
+            != profile.baud_rate
         {
             if let Err(err) = self
                 .port
-                .set_baud_rate(DEFAULT_BAUD)
+                .set_baud_rate(profile.baud_rate)
             {
                 if is_interrupted_error(&err) {
                     return Err(err);
                 }
                 warn!(
-                    "Could not switch to {DEFAULT_BAUD} baud for AT reset ({err}); continuing \
-                     with the normal handshake"
+                    "Could not switch to {} baud for AT reset ({err}); continuing \
+                     with the normal handshake",
+                    profile.baud_rate
                 );
+                self.restore_default_baud_after_at()?;
                 return Ok(());
             }
         }
-        self.active_baud = DEFAULT_BAUD;
+        self.active_baud = profile.baud_rate;
 
-        if let Err(err) = self.write_at_reset_command() {
+        if let Err(err) = self.write_at_reset_command(
+            profile
+                .command
+                .as_bytes(),
+        ) {
             if is_interrupted_error(&err) {
                 return Err(err);
             }
             warn!(
                 "AT reset attempt failed ({err}); continuing with the normal bootloader handshake"
             );
+            self.restore_default_baud_after_at()?;
             return Ok(());
         }
 
-        debug!("AT+RST sent; continuing immediately without waiting for an OK response");
+        debug!(
+            "{} sent; continuing immediately without waiting for an OK response",
+            profile.command
+        );
+
+        self.restore_default_baud_after_at()
+    }
+
+    fn restore_default_baud_after_at(&mut self) -> Result<()> {
+        if self
+            .port
+            .baud_rate()
+            != DEFAULT_BAUD
+        {
+            self.port
+                .set_baud_rate(DEFAULT_BAUD)?;
+        }
+        self.active_baud = DEFAULT_BAUD;
         Ok(())
     }
 
-    fn write_at_reset_command(&mut self) -> Result<()> {
+    fn write_at_reset_command(&mut self, command: &[u8]) -> Result<()> {
+        let mut command_with_line_end = Vec::with_capacity(command.len() + 2);
+        command_with_line_end.extend_from_slice(command);
+        if !command.ends_with(b"\n") {
+            if !command.ends_with(b"\r") {
+                command_with_line_end.push(b'\r');
+            }
+            command_with_line_end.push(b'\n');
+        }
+
         let mut written = 0;
-        while written < AT_RESET_COMMAND.len() {
+        while written < command_with_line_end.len() {
             self.cancel
                 .check()?;
             match self
                 .port
-                .write(&AT_RESET_COMMAND[written..])
+                .write(&command_with_line_end[written..])
             {
                 Ok(0) => {
                     return Err(Error::Io(std::io::Error::new(
@@ -513,11 +649,8 @@ impl<P: Port> Ws63Flasher<P> {
         info!("Changing baud rate to {baud}");
 
         // Send baud rate change command
-        let frame = CommandFrame::set_baud_rate(baud);
-        self.send_command(&frame)?;
-
-        // Wait for command to be processed
-        sleep_interruptible(&self.cancel, BAUD_CHANGE_DELAY)?;
+        let frame = SebootFrame::set_baud_rate(baud);
+        self.send_command_expect_ack(&frame, POST_TRANSFER_MAGIC_TIMEOUT)?;
 
         // Change local baud rate
         self.port
@@ -551,11 +684,11 @@ impl<P: Port> Ws63Flasher<P> {
     }
 
     /// Send a command frame.
-    fn send_command(&mut self, frame: &CommandFrame) -> Result<()> {
+    fn send_command(&mut self, frame: &SebootFrame) -> Result<()> {
         let data = frame.build();
         trace!(
             "Sending command {:?}: {} bytes",
-            frame.command(),
+            frame.command_type(),
             data.len()
         );
 
@@ -567,40 +700,103 @@ impl<P: Port> Ws63Flasher<P> {
         Ok(())
     }
 
+    fn send_command_expect_ack(
+        &mut self,
+        frame: &SebootFrame,
+        timeout: Duration,
+    ) -> Result<SebootAck> {
+        self.send_command(frame)?;
+        sleep_interruptible(&self.cancel, self.control_interval)?;
+        self.wait_for_ack(timeout)
+    }
+
+    /// Send a read-only command again when either the command frame or its ACK
+    /// was lost. A CRC-valid rejection is definitive and is never retried.
+    fn send_command_expect_ack_retrying(
+        &mut self,
+        frame: &SebootFrame,
+        total_timeout: Duration,
+        attempt_timeout: Duration,
+    ) -> Result<SebootAck> {
+        let start = Instant::now();
+        let mut attempt = 0usize;
+
+        loop {
+            self.cancel
+                .check()?;
+            attempt += 1;
+            self.send_command(frame)?;
+            sleep_interruptible(&self.cancel, self.control_interval)?;
+
+            let remaining = total_timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(Error::Timeout(format!(
+                    "Timeout waiting for SEBOOT command ACK after {attempt} attempts"
+                )));
+            }
+
+            match self.wait_for_ack(remaining.min(attempt_timeout)) {
+                Ok(ack) => return Ok(ack),
+                Err(Error::Timeout(_)) if start.elapsed() < total_timeout => {
+                    debug!("SEBOOT ACK attempt {attempt} timed out; resending read-only command");
+                },
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Wait for SEBOOT magic (0xDEADBEEF) response from device.
     ///
     /// After LoaderBoot YMODEM transfer or after sending a download command,
     /// the device responds with a SEBOOT frame starting with the magic bytes.
     /// This function reads bytes until the magic sequence is found, then
     /// drains the remaining frame data.
-    fn wait_for_magic(&mut self, timeout: Duration) -> Result<()> {
-        let magic: [u8; 4] = [0xEF, 0xBE, 0xAD, 0xDE]; // Little-endian DEADBEEF
+    fn wait_for_ack(&mut self, timeout: Duration) -> Result<SebootAck> {
         let start = Instant::now();
         let mut collected = std::mem::take(&mut self.prefetched_magic_bytes);
 
-        debug!("Waiting for SEBOOT magic...");
+        debug!("Waiting for CRC-valid SEBOOT ACK...");
 
-        while start.elapsed() < timeout {
+        loop {
             self.cancel
                 .check()?;
 
-            if let Some(pos) = collected
-                .windows(magic.len())
-                .position(|window| window == magic)
-            {
-                if collected.len() >= pos + 6 {
-                    let len = u16::from_le_bytes([collected[pos + 4], collected[pos + 5]]) as usize;
-                    if collected.len() >= pos + len {
-                        let remainder = collected[pos + len..].to_vec();
-                        if !remainder.is_empty() {
-                            trace!("wait_for_magic remainder: {remainder:02X?}");
-                            self.prefetched_ymodem_bytes
-                                .extend(remainder);
-                        }
-                        debug!("Received SEBOOT magic response");
-                        return Ok(());
-                    }
+            if let Some(matched) = find_ack(&collected) {
+                let remainder = collected[matched.end..].to_vec();
+                if !remainder.is_empty() {
+                    trace!("wait_for_ack remainder: {remainder:02X?}");
+                    self.prefetched_ymodem_bytes
+                        .extend(remainder);
                 }
+                if !matched
+                    .ack
+                    .is_success()
+                {
+                    return Err(Error::CommandRejected {
+                        result: matched
+                            .ack
+                            .result,
+                        status: matched
+                            .ack
+                            .error_code,
+                    });
+                }
+                debug!("Received valid SEBOOT ACK");
+                return Ok(matched.ack);
+            }
+
+            if start.elapsed() >= timeout {
+                break;
+            }
+
+            // Every complete ACK has already been scanned above. Retaining
+            // only a possible partial frame bounds noise without discarding a
+            // newly read ACK before it can be inspected.
+            if collected.len() > 512 {
+                let keep_from = collected
+                    .len()
+                    .saturating_sub(SebootAck::FRAME_LEN - 1);
+                collected.drain(..keep_from);
             }
 
             let mut buf = [0u8; 64];
@@ -609,14 +805,8 @@ impl<P: Port> Ws63Flasher<P> {
                 .read(&mut buf)
             {
                 Ok(n) if n > 0 => {
-                    trace!("wait_for_magic chunk: {:02X?}", &buf[..n]);
+                    trace!("wait_for_ack chunk: {:02X?}", &buf[..n]);
                     collected.extend_from_slice(&buf[..n]);
-                    if collected.len() > 512 {
-                        let keep_from = collected
-                            .len()
-                            .saturating_sub(64);
-                        collected.drain(..keep_from);
-                    }
                 },
                 Ok(_) => {},
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {},
@@ -629,7 +819,15 @@ impl<P: Port> Ws63Flasher<P> {
             }
         }
 
-        Err(Error::Timeout("Timeout waiting for SEBOOT magic".into()))
+        if collected.len() > SebootAck::FRAME_LEN - 1 {
+            let keep_from = collected.len() - (SebootAck::FRAME_LEN - 1);
+            collected.drain(..keep_from);
+        }
+        self.prefetched_magic_bytes = collected;
+
+        Err(Error::Timeout(
+            "Timeout waiting for a valid SEBOOT ACK".into(),
+        ))
     }
 
     /// Transfer LoaderBoot via YMODEM without sending a download command.
@@ -690,78 +888,178 @@ impl<P: Port> Ws63Flasher<P> {
     {
         self.cancel
             .check()?;
+        let plan = self.plan_fwpkg(fwpkg, filter)?;
+        self.execute_fwpkg_plan(fwpkg, &plan, None, &mut progress)
+    }
 
-        if let Some(loaderboot) = fwpkg.loaderboot() {
-            info!("Flashing LoaderBoot: {}", loaderboot.name);
+    /// Flash a typed FWPKG using an external LoaderBoot image.
+    pub fn flash_fwpkg_with_loader<F>(
+        &mut self,
+        loaderboot: &[u8],
+        fwpkg: &Fwpkg,
+        filter: Option<&[&str]>,
+        mut progress: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, usize, usize),
+    {
+        self.cancel
+            .check()?;
+        if fwpkg
+            .loaderboot()
+            .is_some()
+        {
+            return Err(Error::InvalidFwpkg(
+                "external LoaderBoot must only be used with an app-only FWPKG".into(),
+            ));
+        }
+        let plan = self.plan_fwpkg(fwpkg, filter)?;
+        self.execute_fwpkg_plan(fwpkg, &plan, Some(loaderboot), &mut progress)
+    }
 
-            // LoaderBoot: NO download command. After handshake ACK, the device
-            // enters YMODEM mode directly. This matches fbb_burntool and ws63flash.
-            let lb_data = fwpkg.bin_data(loaderboot)?;
-            self.transfer_loaderboot(&loaderboot.name, lb_data, &mut progress)?;
-
-            // Wait for LoaderBoot to initialize (device sends SEBOOT magic when ready)
-            self.wait_for_magic(POST_TRANSFER_MAGIC_TIMEOUT)?;
-
-            // Change baud rate if in late mode
-            if self.late_baud && self.target_baud != DEFAULT_BAUD {
-                self.change_baud_rate(self.target_baud)?;
-            }
-        } else {
-            info!(
-                "FWPKG has no LoaderBoot partition; flashing app-only package through existing \
-                 SEBOOT session"
-            );
-
-            // App-only packages are intended for development flows where a
-            // LoaderBoot/SEBOOT session is already active (for example after a
-            // ROM handshake or an external loader step). Probe that state
-            // explicitly so a ROM-only connection fails early with a protocol
-            // timeout instead of silently treating app bytes as LoaderBoot.
-            self.wait_for_magic(MAGIC_TIMEOUT)?;
-
-            if self.late_baud && self.target_baud != DEFAULT_BAUD {
-                self.change_baud_rate(self.target_baud)?;
-            }
+    fn plan_fwpkg<'a>(
+        &self,
+        fwpkg: &'a Fwpkg,
+        filter: Option<&[&str]>,
+    ) -> Result<Vec<PlannedPartition<'a>>> {
+        if fwpkg
+            .bins
+            .len()
+            != usize::from(
+                fwpkg
+                    .header
+                    .cnt,
+            )
+        {
+            return Err(Error::InvalidFwpkg(format!(
+                "descriptor count changed after parsing: header declares {}, package exposes {}",
+                fwpkg
+                    .header
+                    .cnt,
+                fwpkg
+                    .bins
+                    .len()
+            )));
+        }
+        if self.fwpkg_crc_policy == FwpkgCrcPolicy::Verify {
+            fwpkg.verify_crc()?;
         }
 
-        // Flash remaining partitions
-        let mut flashed_any = false;
-        for bin in fwpkg.normal_bins() {
+        let selected = fwpkg
+            .bins
+            .iter()
+            .filter(|bin| {
+                bin.is_loaderboot()
+                    || filter.is_none_or(|names| {
+                        names
+                            .iter()
+                            .any(|name| {
+                                bin.name
+                                    .contains(name)
+                            })
+                    })
+            });
+        let plan = plan_partitions(selected, self.erase_mode)?;
+        for entry in &plan {
+            if entry.command == ImageCommandPlan::Skip {
+                continue;
+            }
+            let data = fwpkg.bin_data(entry.bin)?;
+            if data.is_empty() {
+                return Err(Error::InvalidFwpkg(format!(
+                    "partition '{}' must not be empty",
+                    entry
+                        .bin
+                        .name
+                )));
+            }
+        }
+        if !self.allow_irreversible
+            && plan
+                .iter()
+                .any(|entry| matches!(entry.command, ImageCommandPlan::OtpEfuse { .. }))
+        {
+            return Err(Error::Unsupported(
+                "FWPKG contains OTP/eFuse data; pass --allow-irreversible to authorize the write"
+                    .into(),
+            ));
+        }
+        Ok(plan)
+    }
+
+    fn execute_fwpkg_plan<F>(
+        &mut self,
+        fwpkg: &Fwpkg,
+        plan: &[PlannedPartition<'_>],
+        external_loaderboot: Option<&[u8]>,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, usize, usize),
+    {
+        if external_loaderboot.is_some_and(<[u8]>::is_empty) {
+            return Err(Error::InvalidFwpkg(
+                "external LoaderBoot image must not be empty".into(),
+            ));
+        }
+
+        if let Some(loader) = plan
+            .iter()
+            .find(|entry| entry.command == ImageCommandPlan::Loader)
+        {
+            info!(
+                "Flashing LoaderBoot: {}",
+                loader
+                    .bin
+                    .name
+            );
+            self.transfer_loaderboot(
+                &loader
+                    .bin
+                    .name,
+                fwpkg.bin_data(loader.bin)?,
+                progress,
+            )?;
+            self.wait_for_ack(POST_TRANSFER_MAGIC_TIMEOUT)?;
+        } else if let Some(loaderboot) = external_loaderboot {
+            info!("Flashing external LoaderBoot ({} bytes)", loaderboot.len());
+            self.transfer_loaderboot("loaderboot", loaderboot, progress)?;
+            self.wait_for_ack(POST_TRANSFER_MAGIC_TIMEOUT)?;
+        } else {
+            return Err(Error::InvalidFwpkg(
+                "app-only FWPKG requires an external LoaderBoot image".into(),
+            ));
+        }
+
+        if self.late_baud && self.target_baud != DEFAULT_BAUD {
+            self.change_baud_rate(self.target_baud)?;
+        }
+
+        for entry in plan
+            .iter()
+            .filter(|entry| entry.command != ImageCommandPlan::Loader)
+        {
             self.cancel
                 .check()?;
-
-            // Apply filter if provided
-            if let Some(names) = filter {
-                if !names
-                    .iter()
-                    .any(|n| {
-                        bin.name
-                            .contains(n)
-                    })
-                {
-                    debug!("Skipping partition: {}", bin.name);
-                    continue;
-                }
-            }
-
             info!(
                 "Flashing partition: {} -> 0x{:08X}",
-                bin.name, bin.burn_addr
+                entry
+                    .bin
+                    .name,
+                entry
+                    .bin
+                    .burn_addr
             );
-
-            let bin_data = fwpkg.bin_data(bin)?;
-            self.download_binary(&bin.name, bin_data, bin.burn_addr, &mut progress)?;
-            flashed_any = true;
-
-            // Inter-partition delay to prevent serial data stale
-            // (MCU won't respond if next command follows immediately)
+            let data = fwpkg.bin_data(entry.bin)?;
+            self.download_planned(
+                &entry
+                    .bin
+                    .name,
+                data,
+                entry.command,
+                progress,
+            )?;
             sleep_interruptible(&self.cancel, PARTITION_DELAY)?;
-        }
-
-        if !flashed_any {
-            return Err(Error::InvalidFwpkg(
-                "No non-LoaderBoot partitions selected for flashing".into(),
-            ));
         }
 
         info!("Flashing complete!");
@@ -769,6 +1067,7 @@ impl<P: Port> Ws63Flasher<P> {
     }
 
     /// Download a single binary to flash with retry mechanism.
+    #[cfg(test)]
     #[allow(clippy::cast_possible_truncation)]
     fn download_binary<F>(
         &mut self,
@@ -780,22 +1079,75 @@ impl<P: Port> Ws63Flasher<P> {
     where
         F: FnMut(&str, usize, usize),
     {
+        let plan = self.raw_flash_plan(data, addr)?;
+        self.download_planned(name, data, plan, progress)
+    }
+
+    #[cfg(test)]
+    fn raw_flash_plan(&self, data: &[u8], addr: u32) -> Result<ImageCommandPlan> {
+        let length = u32::try_from(data.len()).map_err(|_| {
+            Error::Protocol(format!("Firmware too large ({} bytes > 4GB)", data.len()))
+        })?;
+        let aligned = length
+            .checked_add(0xFFF)
+            .ok_or_else(|| Error::Protocol("firmware erase size overflows u32".into()))?
+            & !0xFFF;
+        let erase_size = match self.erase_mode {
+            EraseMode::Normal | EraseMode::Maintenance => aligned,
+            EraseMode::EraseAll => u32::MAX,
+            EraseMode::NoErase => 0,
+        };
+        Ok(ImageCommandPlan::Flash {
+            address: addr,
+            length,
+            erase_size,
+            format: crate::protocol::seboot::FlashFormat::Normal,
+        })
+    }
+
+    fn download_planned<F>(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        plan: ImageCommandPlan,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, usize, usize),
+    {
         self.cancel
             .check()?;
 
+        let irreversible = matches!(plan, ImageCommandPlan::OtpEfuse { .. });
         let mut last_error = None;
 
         for attempt in 1..=MAX_DOWNLOAD_RETRIES {
             self.cancel
                 .check()?;
 
-            match self.try_download_binary(name, data, addr, progress) {
+            match self.try_download_planned(name, data, plan, progress) {
                 Ok(()) => {
                     return Ok(());
                 },
                 Err(e) => {
                     if is_interrupted_error(&e) || crate::is_interrupted_requested() {
                         return Err(e);
+                    }
+
+                    if matches!(
+                        e,
+                        Error::CommandRejected { .. }
+                            | Error::InvalidFwpkg(_)
+                            | Error::Unsupported(_)
+                            | Error::Config(_)
+                    ) {
+                        return Err(e);
+                    }
+
+                    if irreversible {
+                        return Err(Error::Protocol(format!(
+                            "OTP/eFuse write state is unknown after the command was issued; not retrying: {e}"
+                        )));
                     }
 
                     if attempt < MAX_DOWNLOAD_RETRIES {
@@ -828,6 +1180,7 @@ impl<P: Port> Ws63Flasher<P> {
     }
 
     /// Single attempt to download a binary.
+    #[cfg(test)]
     fn try_download_binary<F>(
         &mut self,
         name: &str,
@@ -838,33 +1191,53 @@ impl<P: Port> Ws63Flasher<P> {
     where
         F: FnMut(&str, usize, usize),
     {
+        let plan = self.raw_flash_plan(data, addr)?;
+        self.try_download_planned(name, data, plan, progress)
+    }
+
+    fn try_download_planned<F>(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        plan: ImageCommandPlan,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, usize, usize),
+    {
         self.cancel
             .check()?;
 
-        // Check for oversized data that would truncate
         let len = u32::try_from(data.len()).map_err(|_| {
             Error::Protocol(format!("Firmware too large ({} bytes > 4GB)", data.len()))
         })?;
 
-        debug!(
-            "Downloading {} ({} bytes) to 0x{:08X}",
-            name,
-            data.len(),
-            addr
-        );
+        let planned_len = match plan {
+            ImageCommandPlan::Flash { length, .. }
+            | ImageCommandPlan::Factory { length, .. }
+            | ImageCommandPlan::Nv { length, .. }
+            | ImageCommandPlan::OtpEfuse { length }
+            | ImageCommandPlan::Version { length } => length,
+            ImageCommandPlan::Loader | ImageCommandPlan::Skip => {
+                return Err(Error::Protocol(format!(
+                    "partition {name} has no download command"
+                )));
+            },
+        };
+        if len != planned_len {
+            return Err(Error::InvalidFwpkg(format!(
+                "partition '{name}' declares {planned_len} bytes but contains {len} bytes"
+            )));
+        }
 
-        // Calculate aligned erase size (align up to 0x1000 = 4KB boundary)
-        // This matches the official fbb_burntool behavior.
-        let erase_size = (len + 0xFFF) & !0xFFF;
+        debug!("Downloading {name} ({} bytes) with {plan:?}", data.len());
 
-        // Send download command
-        let frame = CommandFrame::download(addr, len, erase_size);
-        self.send_command(&frame)?;
-
-        // Wait for ACK frame (SEBOOT magic response) from device
-        // The device responds with a SEBOOT frame after processing the download
-        // command. ws63flash calls uart_read_until_magic() here.
-        self.wait_for_magic(POST_TRANSFER_MAGIC_TIMEOUT)?;
+        let frame = plan
+            .frame()
+            .ok_or_else(|| {
+                Error::Protocol(format!("partition {name} has no SEBOOT command frame"))
+            })?;
+        self.send_command_expect_ack(&frame, POST_TRANSFER_MAGIC_TIMEOUT)?;
 
         // Transfer using YMODEM
         // Note: ymodem.transfer() internally calls wait_for_c(), so we don't need
@@ -879,7 +1252,8 @@ impl<P: Port> Ws63Flasher<P> {
 
         let prefetched_input = std::mem::take(&mut self.prefetched_ymodem_bytes);
         let mut ymodem = YmodemTransfer::with_config(&mut self.port, config, &self.cancel)
-            .with_prefetched_input(prefetched_input);
+            .with_prefetched_input(prefetched_input)
+            .with_packet_size(self.packet_size)?;
         ymodem.transfer(name, data, |current, total| {
             progress(name, current, total);
         })?;
@@ -887,7 +1261,7 @@ impl<P: Port> Ws63Flasher<P> {
 
         // BurnTool waits for a SEBOOT ACK after each partition transfer before
         // issuing the next download command. BS2X requires the same sequencing.
-        self.wait_for_magic(POST_TRANSFER_MAGIC_TIMEOUT)?;
+        self.wait_for_ack(POST_TRANSFER_MAGIC_TIMEOUT)?;
 
         debug!("{name} transfer complete");
         Ok(())
@@ -902,6 +1276,33 @@ impl<P: Port> Ws63Flasher<P> {
     pub fn write_bins(&mut self, loaderboot: &[u8], bins: &[(&[u8], u32)]) -> Result<()> {
         self.cancel
             .check()?;
+        if loaderboot.is_empty() {
+            return Err(Error::InvalidFwpkg(
+                "LoaderBoot image must not be empty".into(),
+            ));
+        }
+
+        let descriptors: Vec<FwpkgBinInfo> = bins
+            .iter()
+            .enumerate()
+            .map(|(index, (data, address))| {
+                let length = u32::try_from(data.len()).map_err(|_| {
+                    Error::Protocol(format!(
+                        "binary_{index} is too large ({} bytes > 4GB)",
+                        data.len()
+                    ))
+                })?;
+                Ok(FwpkgBinInfo {
+                    name: format!("binary_{index}"),
+                    offset: 0,
+                    length,
+                    burn_addr: *address,
+                    burn_size: length,
+                    partition_type: PartitionType::Normal,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let plan = plan_partitions(descriptors.iter(), self.erase_mode)?;
 
         info!("Writing LoaderBoot ({} bytes)", loaderboot.len());
 
@@ -909,7 +1310,7 @@ impl<P: Port> Ws63Flasher<P> {
         self.transfer_loaderboot("loaderboot", loaderboot, &mut |_, _, _| {})?;
 
         // Wait for LoaderBoot to initialize
-        self.wait_for_magic(MAGIC_TIMEOUT)?;
+        self.wait_for_ack(MAGIC_TIMEOUT)?;
 
         // Change baud rate if in late mode
         if self.late_baud && self.target_baud != DEFAULT_BAUD {
@@ -917,22 +1318,118 @@ impl<P: Port> Ws63Flasher<P> {
         }
 
         // Download remaining binaries
-        for (i, (data, addr)) in bins
+        for (entry, (data, _addr)) in plan
             .iter()
-            .enumerate()
+            .zip(bins.iter())
         {
             self.cancel
                 .check()?;
 
-            let name = format!("binary_{i}");
-            info!("Writing {} ({} bytes) to 0x{:08X}", name, data.len(), addr);
-            self.download_binary(&name, data, *addr, &mut |_, _, _| {})?;
+            info!(
+                "Writing {} ({} bytes) to 0x{:08X}",
+                entry
+                    .bin
+                    .name,
+                data.len(),
+                entry
+                    .bin
+                    .burn_addr
+            );
+            self.download_planned(
+                &entry
+                    .bin
+                    .name,
+                data,
+                entry.command,
+                &mut |_, _, _| {},
+            )?;
 
             // Inter-partition delay
             sleep_interruptible(&self.cancel, PARTITION_DELAY)?;
         }
 
         Ok(())
+    }
+
+    /// Read a bounded flash range through LoaderBoot and YMODEM-1K.
+    pub fn read_flash<F>(
+        &mut self,
+        loaderboot: &[u8],
+        address: u32,
+        size: u32,
+        output: &mut dyn Write,
+        mut progress: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, usize, usize),
+    {
+        self.cancel
+            .check()?;
+        if size == 0 {
+            return Err(Error::Config(
+                "flash readback size must be greater than zero".into(),
+            ));
+        }
+        address
+            .checked_add(size - 1)
+            .ok_or_else(|| Error::Config("flash readback range overflows u32".into()))?;
+        if loaderboot.is_empty() {
+            return Err(Error::InvalidFwpkg(
+                "flash readback requires a non-empty LoaderBoot image".into(),
+            ));
+        }
+
+        self.transfer_loaderboot("loaderboot", loaderboot, &mut |_, _, _| {})?;
+        self.wait_for_ack(POST_TRANSFER_MAGIC_TIMEOUT)?;
+        if self.late_baud && self.target_baud != DEFAULT_BAUD {
+            self.change_baud_rate(self.target_baud)?;
+        }
+
+        let frame = SebootFrame::upload_data(address, size);
+        self.send_command_expect_ack_retrying(
+            &frame,
+            POST_TRANSFER_MAGIC_TIMEOUT,
+            COMMAND_ACK_RETRY_INTERVAL,
+        )?;
+
+        let original_timeout = self
+            .port
+            .timeout();
+        let receive_timeout = Duration::from_millis(100);
+        if original_timeout != receive_timeout {
+            self.port
+                .set_timeout(receive_timeout)?;
+        }
+
+        let receive_result = {
+            let config = YmodemReceiveConfig {
+                packet_timeout: Duration::from_secs(1),
+                max_retries: 10,
+            };
+            let prefetched_input = std::mem::take(&mut self.prefetched_ymodem_bytes);
+            let mut receiver = YmodemReceiver::with_config(&mut self.port, config, &self.cancel)
+                .with_prefetched_input(prefetched_input);
+            receiver.receive(size as usize, output, |current, total| {
+                progress("readback", current, total);
+            })
+        };
+
+        let restore_result = if original_timeout != receive_timeout {
+            self.port
+                .set_timeout(original_timeout)
+        } else {
+            Ok(())
+        };
+        match restore_result {
+            Ok(()) => receive_result,
+            Err(restore_err) => match receive_result {
+                Ok(()) => Err(restore_err),
+                Err(receive_err) => {
+                    warn!("Could not restore serial timeout after readback: {restore_err}");
+                    Err(receive_err)
+                },
+            },
+        }
     }
 
     /// Erase entire flash.
@@ -942,11 +1439,8 @@ impl<P: Port> Ws63Flasher<P> {
 
         info!("Erasing entire flash...");
 
-        let frame = CommandFrame::erase_all();
-        self.send_command(&frame)?;
-
-        // Wait for erase to complete
-        sleep_interruptible(&self.cancel, Duration::from_secs(5))?;
+        let frame = SebootFrame::erase_all();
+        self.send_command_expect_ack(&frame, Duration::from_secs(60))?;
 
         info!("Flash erased");
         Ok(())
@@ -959,7 +1453,7 @@ impl<P: Port> Ws63Flasher<P> {
 
         info!("Resetting device...");
 
-        let frame = CommandFrame::reset();
+        let frame = SebootFrame::reset();
         self.send_command(&frame)?;
 
         Ok(())
@@ -1094,6 +1588,10 @@ mod native_impl {
 }
 
 impl<P: Port> crate::target::Flasher for Ws63Flasher<P> {
+    fn configure(&mut self, options: FlashOptions) -> Result<()> {
+        Ws63Flasher::configure(self, options)
+    }
+
     fn connect(&mut self) -> Result<()> {
         self.connect()
     }
@@ -1109,12 +1607,37 @@ impl<P: Port> crate::target::Flasher for Ws63Flasher<P> {
         })
     }
 
+    fn flash_fwpkg_with_loader(
+        &mut self,
+        loaderboot: &[u8],
+        fwpkg: &Fwpkg,
+        filter: Option<&[&str]>,
+        progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<()> {
+        self.flash_fwpkg_with_loader(loaderboot, fwpkg, filter, |name, current, total| {
+            progress(name, current, total);
+        })
+    }
+
     fn write_bins(&mut self, loaderboot: &[u8], bins: &[(&[u8], u32)]) -> Result<()> {
         self.write_bins(loaderboot, bins)
     }
 
     fn erase_all(&mut self) -> Result<()> {
         self.erase_all()
+    }
+
+    fn read_flash(
+        &mut self,
+        loaderboot: &[u8],
+        address: u32,
+        size: u32,
+        output: &mut dyn Write,
+        progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<()> {
+        self.read_flash(loaderboot, address, size, output, |name, current, total| {
+            progress(name, current, total);
+        })
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -1137,6 +1660,7 @@ impl<P: Port> crate::target::Flasher for Ws63Flasher<P> {
             .close();
     }
 
+    #[cfg(feature = "native")]
     fn into_monitor(self: Box<Self>, baud_rate: u32) -> Result<crate::monitor::MonitorSession> {
         let Self { port, .. } = *self;
         port.into_monitor_session(baud_rate)
@@ -1149,7 +1673,7 @@ mod tests {
         super::*,
         crate::{
             port::Port,
-            target::ws63::protocol::{Command, HANDSHAKE_ACK},
+            protocol::seboot::{CommandType, FlashFormat, SebootAck, SebootFrame},
         },
         std::{
             io::{Read, Write},
@@ -1160,6 +1684,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum MockEvent {
         SetTimeout(Duration),
+        SetBaud(u32),
         Clear,
         Write(Vec<u8>),
         Flush,
@@ -1182,6 +1707,8 @@ mod tests {
         handshake_response: Option<Vec<u8>>,
         at_resets_before_handshake: usize,
         at_reset_writes: usize,
+        command_response: Option<(usize, Vec<u8>)>,
+        seboot_command_writes: usize,
         dtr: bool,
         rts: bool,
     }
@@ -1200,6 +1727,8 @@ mod tests {
                 handshake_response: None,
                 at_resets_before_handshake: 0,
                 at_reset_writes: 0,
+                command_response: None,
+                seboot_command_writes: 0,
                 dtr: false,
                 rts: false,
             }
@@ -1220,17 +1749,28 @@ mod tests {
             self
         }
 
+        fn with_command_response_after(mut self, writes: usize, response: Vec<u8>) -> Self {
+            self.command_response = Some((writes, response));
+            self
+        }
+
         fn handshake_ack_frame() -> Vec<u8> {
-            let mut frame = HANDSHAKE_ACK.to_vec();
-            let crc = crate::protocol::crc::crc16_xmodem(&frame);
-            frame.extend_from_slice(&crc.to_le_bytes());
-            frame
+            SebootAck::HANDSHAKE_ACK.to_vec()
         }
 
         fn captured_handshake_ack_frame() -> Vec<u8> {
             vec![
                 0xEF, 0xBE, 0xAD, 0xDE, 0x0C, 0x00, 0xE1, 0x1E, 0x5A, 0xA5, 0xDA, 0xC7,
             ]
+        }
+
+        fn ack_frame(result: u8, status: u8) -> Vec<u8> {
+            let mut frame = vec![
+                0xEF, 0xBE, 0xAD, 0xDE, 0x0C, 0x00, 0xE1, 0x1E, result, status, 0x00, 0x00,
+            ];
+            let crc = crate::protocol::crc::crc16_xmodem(&frame[..SebootAck::FRAME_LEN - 2]);
+            frame[SebootAck::FRAME_LEN - 2..].copy_from_slice(&crc.to_le_bytes());
+            frame
         }
 
         fn fail_next_write(&self, kind: std::io::ErrorKind) {
@@ -1295,6 +1835,10 @@ mod tests {
         }
 
         fn set_baud_rate(&mut self, baud_rate: u32) -> Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(MockEvent::SetBaud(baud_rate));
             self.baud_rate = baud_rate;
             Ok(())
         }
@@ -1383,11 +1927,11 @@ mod tests {
                 .map_err(|e| std::io::Error::other(format!("mutex poisoned: {e}")))?
                 .extend_from_slice(buf);
 
-            if buf == AT_RESET_COMMAND {
+            if matches!(buf, b"AT+RST\r\n" | b"at+rst\r\n") {
                 self.at_reset_writes += 1;
             }
 
-            if buf.get(6) == Some(&(Command::Handshake as u8))
+            if buf.get(6) == Some(&(CommandType::Handshake as u8))
                 && self.at_reset_writes >= self.at_resets_before_handshake
             {
                 if let Some(response) = &self.handshake_response {
@@ -1395,6 +1939,25 @@ mod tests {
                         .lock()
                         .map_err(|e| std::io::Error::other(format!("mutex poisoned: {e}")))?
                         .extend_from_slice(response);
+                }
+            }
+            if buf.starts_with(&[0xEF, 0xBE, 0xAD, 0xDE])
+                && buf.get(6) != Some(&(CommandType::Handshake as u8))
+            {
+                self.seboot_command_writes += 1;
+                if self
+                    .command_response
+                    .as_ref()
+                    .is_some_and(|(writes, _)| self.seboot_command_writes >= *writes)
+                {
+                    let (_, response) = self
+                        .command_response
+                        .take()
+                        .expect("command response must be present");
+                    self.read_buffer
+                        .lock()
+                        .map_err(|e| std::io::Error::other(format!("mutex poisoned: {e}")))?
+                        .extend_from_slice(&response);
                 }
             }
             Ok(buf.len())
@@ -1409,6 +1972,18 @@ mod tests {
         }
     }
 
+    fn ymodem_receive_block(marker: u8, sequence: u8, block_size: usize, data: &[u8]) -> Vec<u8> {
+        assert!(data.len() <= block_size);
+        let mut payload = vec![0u8; block_size];
+        payload[..data.len()].copy_from_slice(data);
+        let crc = crate::protocol::crc::crc16_xmodem(&payload);
+        let mut block = Vec::with_capacity(block_size + 5);
+        block.extend_from_slice(&[marker, sequence, !sequence]);
+        block.extend_from_slice(&payload);
+        block.extend_from_slice(&crc.to_be_bytes());
+        block
+    }
+
     /// Test creating a Ws63Flasher with a mock port.
     #[test]
     fn test_flasher_new_with_mock_port() {
@@ -1417,7 +1992,11 @@ mod tests {
 
         assert_eq!(flasher.target_baud, 921600);
         assert!(!flasher.late_baud);
-        assert!(flasher.at_reset_before_connect);
+        assert!(
+            flasher
+                .at_reset
+                .is_some()
+        );
         assert_eq!(flasher.verbose, 0);
     }
 
@@ -1431,7 +2010,11 @@ mod tests {
             .with_verbose(2);
 
         assert!(flasher.late_baud);
-        assert!(!flasher.at_reset_before_connect);
+        assert!(
+            flasher
+                .at_reset
+                .is_none()
+        );
         assert_eq!(flasher.verbose, 2);
         assert_eq!(flasher.handshake_baud(), DEFAULT_BAUD);
     }
@@ -1448,7 +2031,7 @@ mod tests {
             .connect()
             .unwrap();
 
-        let handshake = CommandFrame::handshake(DEFAULT_BAUD).build();
+        let handshake = SebootFrame::handshake(DEFAULT_BAUD).build();
         let events = observer.events();
         assert_eq!(events[0], MockEvent::SetTimeout(HANDSHAKE_READ_TIMEOUT));
         assert_eq!(events[1], MockEvent::Clear);
@@ -1513,6 +2096,24 @@ mod tests {
     }
 
     #[test]
+    fn test_connect_finds_success_after_failure_ack_in_same_read() {
+        let mut response = MockPort::ack_frame(0x00, 0x37);
+        response.extend_from_slice(&MockPort::handshake_ack_frame());
+        response.push(b'C');
+        let port = MockPort::new("/dev/ttyUSB0")
+            .with_handshake_response(response)
+            .with_max_read_size(256);
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none())
+            .with_at_reset(false);
+
+        flasher
+            .connect()
+            .expect("a later CRC-valid success ACK in the same read must be accepted");
+
+        assert_eq!(flasher.prefetched_ymodem_bytes, vec![b'C']);
+    }
+
+    #[test]
     fn test_connect_accepts_captured_ack_with_nonzero_status_byte() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1568,7 +2169,7 @@ mod tests {
             .connect()
             .unwrap();
 
-        let handshake = CommandFrame::handshake(DEFAULT_BAUD).build();
+        let handshake = SebootFrame::handshake(DEFAULT_BAUD).build();
         let events = observer.events();
         assert!(
             events
@@ -1579,6 +2180,45 @@ mod tests {
             events
                 .iter()
                 .any(|event| event == &MockEvent::Write(handshake.clone()))
+        );
+    }
+
+    #[test]
+    fn test_failed_at_reset_restores_default_baud_before_handshake() {
+        let port =
+            MockPort::new("/dev/ttyUSB0").with_handshake_response(MockPort::handshake_ack_frame());
+        port.fail_next_write(std::io::ErrorKind::BrokenPipe);
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none())
+            .with_at_reset_profile(Some(AtResetProfile {
+                command: "at+reset",
+                baud_rate: 9_600,
+            }));
+
+        flasher
+            .connect()
+            .unwrap();
+
+        let events = observer.events();
+        let reset_write = events
+            .iter()
+            .position(|event| event == &MockEvent::Write(b"at+reset\r\n".to_vec()))
+            .unwrap();
+        let restored = events
+            .iter()
+            .position(|event| event == &MockEvent::SetBaud(DEFAULT_BAUD))
+            .unwrap();
+        let handshake = SebootFrame::handshake(DEFAULT_BAUD).build();
+        let handshake_write = events
+            .iter()
+            .position(|event| matches!(event, MockEvent::Write(bytes) if bytes == &handshake))
+            .unwrap();
+        assert!(reset_write < restored && restored < handshake_write);
+        assert_eq!(
+            flasher
+                .port
+                .baud_rate(),
+            DEFAULT_BAUD
         );
     }
 
@@ -1596,7 +2236,7 @@ mod tests {
             result,
             Err(Error::Io(ref err)) if err.kind() == std::io::ErrorKind::Interrupted
         ));
-        let handshake = CommandFrame::handshake(DEFAULT_BAUD).build();
+        let handshake = SebootFrame::handshake(DEFAULT_BAUD).build();
         assert!(
             !observer
                 .events()
@@ -1793,10 +2433,9 @@ mod tests {
     fn test_create_flasher_with_port_shared_seboot_chips() {
         use crate::target::ChipFamily;
 
-        for (family, expects_at_reset) in [
-            (ChipFamily::Ws63, true),
-            (ChipFamily::Bs2x, false),
-            (ChipFamily::Bs25, false),
+        for (family, expected_at_command) in [
+            (ChipFamily::Ws63, Some(b"at+rst\r\n".as_slice())),
+            (ChipFamily::Bs2x, None),
         ] {
             let port = MockPort::new("/dev/ttyUSB0")
                 .with_handshake_response(MockPort::handshake_ack_frame());
@@ -1809,15 +2448,83 @@ mod tests {
                 .connect()
                 .unwrap();
 
-            let sent_at_reset = observer
-                .events()
+            let events = observer.events();
+            let sent_at_reset = events
                 .iter()
-                .any(|event| event == &MockEvent::Write(AT_RESET_COMMAND.to_vec()));
+                .filter_map(|event| match event {
+                    MockEvent::Write(bytes) => Some(bytes.as_slice()),
+                    _ => None,
+                })
+                .find(|bytes| bytes.ends_with(b"\r\n"));
             assert_eq!(
-                sent_at_reset, expects_at_reset,
-                "unexpected AT reset behavior for {family}"
+                sent_at_reset, expected_at_command,
+                "unexpected AT reset for {family}"
             );
         }
+
+        let result = ChipFamily::Bs25.create_flasher_with_port(
+            MockPort::new("/dev/ttyUSB0"),
+            DEFAULT_BAUD,
+            false,
+            0,
+        );
+        assert!(matches!(result, Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn test_exact_profile_at_reset_commands_and_bauds() {
+        use crate::target::find_chip_profile;
+
+        for (name, command, baud) in [
+            ("ws63", b"at+rst\r\n".as_slice(), 115_200),
+            ("hi2131", b"at+reset\r\n".as_slice(), 9_600),
+            ("nb17", b"AT+NRB\r\n".as_slice(), 115_200),
+            ("bs21", b"AT+REBOOT\r\n".as_slice(), 115_200),
+        ] {
+            let port = MockPort::new("/dev/ttyUSB0")
+                .with_handshake_response(MockPort::handshake_ack_frame());
+            let observer = port.clone();
+            let profile = find_chip_profile(name).unwrap();
+            let mut flasher = profile
+                .create_flasher_with_port(port, DEFAULT_BAUD, false, 0)
+                .unwrap();
+
+            flasher
+                .connect()
+                .unwrap();
+
+            let events = observer.events();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event == &MockEvent::Write(command.to_vec())),
+                "{name} did not send its exact AT reset command"
+            );
+            if baud != DEFAULT_BAUD {
+                assert!(events.contains(&MockEvent::SetBaud(baud)));
+                assert!(events.contains(&MockEvent::SetBaud(DEFAULT_BAUD)));
+            }
+            assert_eq!(observer.baud_rate(), DEFAULT_BAUD);
+        }
+    }
+
+    #[test]
+    fn test_required_at_reset_without_profile_fails_before_io() {
+        let port = MockPort::new("/dev/ttyUSB0");
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none())
+            .with_at_reset_profile(None);
+        let result = flasher.configure(FlashOptions {
+            before_reset: ResetPolicy::Always,
+            ..FlashOptions::default()
+        });
+
+        assert!(matches!(result, Err(Error::Unsupported(_))));
+        assert!(
+            observer
+                .events()
+                .is_empty()
+        );
     }
 
     /// Test unsupported chip family still returns an error for generic ports.
@@ -1847,6 +2554,7 @@ mod tests {
         let mut port = MockPort::new("/dev/ttyUSB0");
         port.set_baud_rate(921_600)
             .unwrap();
+        port.add_read_data(&SebootAck::HANDSHAKE_ACK);
 
         let mut flasher = Ws63Flasher::with_cancel(port, 921_600, CancelContext::none());
         flasher.active_baud = 921_600;
@@ -1862,6 +2570,207 @@ mod tests {
                 .port
                 .baud_rate(),
             460_800
+        );
+    }
+
+    #[test]
+    fn test_baud_switch_requires_valid_ack_before_local_change() {
+        let port = MockPort::new("/dev/ttyUSB0");
+        port.add_read_data(&SebootAck::HANDSHAKE_ACK);
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        flasher
+            .change_baud_rate(460_800)
+            .unwrap();
+
+        let events = observer.events();
+        let command = SebootFrame::set_baud_rate(460_800).build();
+        let write_index = events
+            .iter()
+            .position(|event| matches!(event, MockEvent::Write(bytes) if bytes == &command))
+            .unwrap();
+        let baud_index = events
+            .iter()
+            .position(|event| event == &MockEvent::SetBaud(460_800))
+            .unwrap();
+        assert!(write_index < baud_index);
+    }
+
+    #[test]
+    fn test_empty_raw_write_plan_fails_before_loader_io() {
+        let port = MockPort::new("/dev/ttyUSB0");
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        let result = flasher.write_bins(&[0xAA], &[]);
+
+        assert!(matches!(result, Err(Error::InvalidFwpkg(_))));
+        assert!(
+            observer
+                .events()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_fwpkg_crc_is_checked_by_default_and_can_be_explicitly_skipped() {
+        let mut package_bytes = hisi_fwpkg::build_fwpkg(&[
+            hisi_fwpkg::Partition::new("loaderboot", vec![0xAA], 0, PartitionType::Loader),
+            hisi_fwpkg::Partition::new("app", vec![0x55], 0x0023_0000, PartitionType::Normal),
+        ])
+        .unwrap();
+        package_bytes[4] ^= 0x01;
+        let package = Fwpkg::from_bytes(package_bytes).unwrap();
+
+        let port = MockPort::new("/dev/ttyUSB0");
+        let observer = port.clone();
+        let flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+        assert!(matches!(
+            flasher.plan_fwpkg(&package, None),
+            Err(Error::InvalidFwpkg(message)) if message.contains("crc mismatch")
+        ));
+        assert!(
+            observer
+                .events()
+                .is_empty()
+        );
+
+        let mut unchecked = Ws63Flasher::with_cancel(
+            MockPort::new("/dev/ttyUSB0"),
+            DEFAULT_BAUD,
+            CancelContext::none(),
+        );
+        unchecked
+            .configure(FlashOptions {
+                verify_fwpkg_crc: false,
+                ..FlashOptions::default()
+            })
+            .unwrap();
+        assert_eq!(
+            unchecked
+                .plan_fwpkg(&package, None)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_fwpkg_descriptor_count_mutation_fails_before_loader_io() {
+        let package_bytes = hisi_fwpkg::build_fwpkg(&[
+            hisi_fwpkg::Partition::new("loaderboot", vec![0xAA], 0, PartitionType::Loader),
+            hisi_fwpkg::Partition::new("app", vec![0x55], 0x0023_0000, PartitionType::Normal),
+        ])
+        .unwrap();
+        let mut package = Fwpkg::from_bytes(package_bytes).unwrap();
+        package
+            .bins
+            .pop();
+        let port = MockPort::new("/dev/ttyUSB0");
+        let observer = port.clone();
+        let flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        assert!(matches!(
+            flasher.plan_fwpkg(&package, None),
+            Err(Error::InvalidFwpkg(message)) if message.contains("descriptor count changed")
+        ));
+        assert!(
+            observer
+                .events()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_invalid_readback_ranges_fail_before_loader_io() {
+        for (address, size) in [(0, 0), (u32::MAX, 2)] {
+            let port = MockPort::new("/dev/ttyUSB0");
+            let observer = port.clone();
+            let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+            let mut output = Vec::new();
+
+            let result = flasher.read_flash(&[0xAA], address, size, &mut output, |_, _, _| {});
+
+            assert!(matches!(result, Err(Error::Config(_))));
+            assert!(
+                observer
+                    .events()
+                    .is_empty()
+            );
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_read_flash_runs_loader_command_receive_and_restores_timeout() {
+        use crate::protocol::ymodem::{SOH_BLOCK_SIZE, STX_BLOCK_SIZE, control};
+
+        let expected = [0x10, 0x20, 0x30, 0x40];
+        let expected_size = u32::try_from(expected.len()).expect("test payload fits in u32");
+        let address = 0x0020_0000;
+        let mut response = vec![
+            control::C,
+            control::ACK,
+            control::ACK,
+            control::ACK,
+            control::C,
+            control::ACK,
+        ];
+        response.extend_from_slice(&MockPort::handshake_ack_frame());
+        response.extend_from_slice(&MockPort::handshake_ack_frame());
+        response.extend_from_slice(&ymodem_receive_block(
+            control::SOH,
+            0,
+            SOH_BLOCK_SIZE,
+            b"readback.bin\0".as_slice(),
+        ));
+        response.extend_from_slice(&ymodem_receive_block(
+            control::STX,
+            1,
+            STX_BLOCK_SIZE,
+            &expected,
+        ));
+        response.push(control::EOT);
+        response.extend_from_slice(&ymodem_receive_block(control::SOH, 0, SOH_BLOCK_SIZE, &[]));
+
+        let port = MockPort::new("/dev/ttyUSB0");
+        port.add_read_data(&response);
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+        let mut output = Vec::new();
+        let mut progress = Vec::new();
+
+        flasher
+            .read_flash(
+                &[0xAA],
+                address,
+                expected_size,
+                &mut output,
+                |_, current, total| progress.push((current, total)),
+            )
+            .expect("scripted readback session should complete");
+
+        assert_eq!(output, expected);
+        assert_eq!(progress.last(), Some(&(expected.len(), expected.len())));
+        assert!(
+            observer
+                .events()
+                .contains(&MockEvent::Write(
+                    SebootFrame::upload_data(address, expected_size).build()
+                ))
+        );
+        assert!(
+            observer
+                .events()
+                .contains(&MockEvent::SetTimeout(Duration::from_millis(100)))
+        );
+        assert_eq!(observer.timeout(), Duration::from_secs(1));
+        assert_eq!(
+            observer
+                .events()
+                .last(),
+            Some(&MockEvent::SetTimeout(Duration::from_secs(1)))
         );
     }
 
@@ -1945,64 +2854,188 @@ mod tests {
         assert_eq!((0x12345u32 + 0xFFF) & !0xFFF, 0x13000);
     }
 
-    /// Regression: wait_for_magic correctly detects SEBOOT magic bytes.
+    /// Regression: wait_for_ack accepts a complete CRC-valid ACK amid noise.
     ///
     /// After LoaderBoot transfer and after each download command, the device
     /// sends a SEBOOT frame starting with 0xDEADBEEF (little-endian: EF BE AD
-    /// DE). wait_for_magic must find this pattern in the byte stream.
+    /// DE). The complete ACK must be validated before it is accepted.
     #[test]
-    fn test_wait_for_magic_finds_magic() {
+    fn test_wait_for_ack_finds_valid_ack() {
         let port = MockPort::new("/dev/ttyUSB0");
 
-        // Simulate device response: some garbage then magic + frame data
+        // Simulate device response: some garbage then a valid ACK.
         let mut response = vec![0x00, 0x41, 0x42]; // garbage bytes
-        response.extend_from_slice(&[0xEF, 0xBE, 0xAD, 0xDE]); // magic
-        response.extend_from_slice(&[0x0C, 0x00, 0xE1, 0x1E, 0x5A, 0x00, 0x00, 0x00]); // frame
+        response.extend_from_slice(&SebootAck::HANDSHAKE_ACK);
         port.add_read_data(&response);
 
         let mut flasher = Ws63Flasher::with_cancel(port, 921600, CancelContext::none());
-        let result = flasher.wait_for_magic(Duration::from_millis(500));
-        assert!(
-            result.is_ok(),
-            "wait_for_magic should succeed when magic is present"
-        );
+        let result = flasher.wait_for_ack(Duration::from_millis(500));
+        assert!(result.is_ok(), "wait_for_ack should accept a valid ACK");
     }
 
-    /// Regression: wait_for_magic times out when no magic present.
+    /// Regression: wait_for_ack times out when no ACK is present.
     #[test]
-    fn test_wait_for_magic_timeout_no_magic() {
+    fn test_wait_for_ack_timeout_without_ack() {
         let port = MockPort::new("/dev/ttyUSB0");
         // No data in buffer -> should timeout
         let mut flasher = Ws63Flasher::with_cancel(port, 921600, CancelContext::none());
-        let result = flasher.wait_for_magic(Duration::from_millis(100));
-        assert!(
-            result.is_err(),
-            "wait_for_magic should timeout with no data"
-        );
+        let result = flasher.wait_for_ack(Duration::from_millis(100));
+        assert!(result.is_err(), "wait_for_ack should timeout with no data");
     }
 
-    /// Regression: wait_for_magic with magic preceded by partial match.
+    /// Regression: wait_for_ack handles a partial magic prefix before an ACK.
     ///
     /// Tests the edge case where some bytes of the magic appear before the
     /// full magic sequence (e.g., 0xEF followed by garbage, then the real
     /// magic).
     #[test]
-    fn test_wait_for_magic_partial_then_real() {
+    fn test_wait_for_ack_partial_then_real() {
         let port = MockPort::new("/dev/ttyUSB0");
 
         // Partial magic (0xEF 0xBE) then non-magic, then real magic
         let mut response = Vec::new();
         response.extend_from_slice(&[0xEF, 0xBE, 0x00]); // partial match then break
-        response.extend_from_slice(&[0xEF, 0xBE, 0xAD, 0xDE]); // real magic
-        response.extend_from_slice(&[0x0C, 0x00, 0xE1, 0x1E, 0x5A, 0x00, 0x00, 0x00]); // complete frame tail
+        response.extend_from_slice(&SebootAck::HANDSHAKE_ACK);
         port.add_read_data(&response);
 
         let mut flasher = Ws63Flasher::with_cancel(port, 921600, CancelContext::none());
-        let result = flasher.wait_for_magic(Duration::from_millis(500));
+        let result = flasher.wait_for_ack(Duration::from_millis(500));
+        assert!(result.is_ok(), "wait_for_ack should handle partial matches");
+    }
+
+    #[test]
+    fn test_wait_for_ack_rejects_crc_valid_failure_immediately() {
+        let port = MockPort::new("/dev/ttyUSB0");
+        port.add_read_data(&MockPort::ack_frame(0x00, 0x37));
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        let result = flasher.wait_for_ack(Duration::from_millis(100));
+
+        assert!(matches!(
+            result,
+            Err(Error::CommandRejected {
+                result: 0x00,
+                status: 0x37
+            })
+        ));
+    }
+
+    #[test]
+    fn test_wait_for_ack_scans_new_chunk_before_trimming_noise() {
+        let port = MockPort::new("/dev/ttyUSB0").with_max_read_size(64);
+        let mut response = vec![0x11; 512];
+        response.extend_from_slice(&MockPort::handshake_ack_frame());
+        port.add_read_data(&response);
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        let result = flasher.wait_for_ack(Duration::from_millis(500));
+
         assert!(
             result.is_ok(),
-            "wait_for_magic should handle partial matches"
+            "ACK crossing the 512-byte noise bound was lost"
         );
+    }
+
+    #[test]
+    fn test_read_only_command_retries_after_lost_ack() {
+        let frame = SebootFrame::upload_data(0x0020_0000, 0x1000);
+        let built = frame.build();
+        let port = MockPort::new("/dev/ttyUSB0")
+            .with_command_response_after(2, MockPort::handshake_ack_frame());
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        flasher
+            .send_command_expect_ack_retrying(
+                &frame,
+                Duration::from_millis(100),
+                Duration::from_millis(2),
+            )
+            .expect("the second read-only command attempt should receive the ACK");
+
+        assert_eq!(
+            observer
+                .events()
+                .iter()
+                .filter(|event| event == &&MockEvent::Write(built.clone()))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_download_does_not_retry_crc_valid_rejection() {
+        let port = MockPort::new("/dev/ttyUSB0");
+        port.add_read_data(&MockPort::ack_frame(0x00, 0x37));
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+        let plan = ImageCommandPlan::Flash {
+            address: 0x0020_0000,
+            length: 1,
+            erase_size: 0x1000,
+            format: FlashFormat::Normal,
+        };
+
+        let result = flasher.download_planned("app.bin", &[0xA5], plan, &mut |_, _, _| {});
+
+        assert!(matches!(
+            result,
+            Err(Error::CommandRejected {
+                result: 0x00,
+                status: 0x37
+            })
+        ));
+        assert_eq!(
+            observer
+                .events()
+                .iter()
+                .filter(|event| matches!(event, MockEvent::Write(bytes) if bytes.get(6) == Some(&(CommandType::DownloadFlashImage as u8))))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_irreversible_download_never_retries_after_command_issue() {
+        let port = MockPort::new("/dev/ttyUSB0");
+        let mut response = MockPort::handshake_ack_frame();
+        response.extend_from_slice(&[b'C', crate::protocol::ymodem::control::CAN]);
+        port.add_read_data(&response);
+        let observer = port.clone();
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        let result = flasher.download_planned(
+            "efuse.bin",
+            &[0xA5],
+            ImageCommandPlan::OtpEfuse { length: 1 },
+            &mut |_, _, _| {},
+        );
+
+        assert!(matches!(
+            result,
+            Err(Error::Protocol(message)) if message.contains("state is unknown") && message.contains("not retrying")
+        ));
+        assert_eq!(
+            observer
+                .events()
+                .iter()
+                .filter(|event| matches!(event, MockEvent::Write(bytes) if bytes.get(6) == Some(&(CommandType::DownloadOtpEfuse as u8))))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_wait_for_ack_never_accepts_bad_crc() {
+        let port = MockPort::new("/dev/ttyUSB0");
+        let mut corrupt = SebootAck::HANDSHAKE_ACK;
+        corrupt[SebootAck::FRAME_LEN - 1] ^= 0xFF;
+        port.add_read_data(&corrupt);
+        let mut flasher = Ws63Flasher::with_cancel(port, DEFAULT_BAUD, CancelContext::none());
+
+        let result = flasher.wait_for_ack(Duration::from_millis(20));
+
+        assert!(matches!(result, Err(Error::Timeout(_))));
     }
 
     /// Regression: LoaderBoot must NOT send download command (0xD2).
@@ -2083,19 +3116,13 @@ mod tests {
 
         // Simulate: device sends magic ACK after download command, then 'C' for YMODEM
         let mut response = Vec::new();
-        // ACK frame for download command (magic + frame data)
-        response.extend_from_slice(&[0xEF, 0xBE, 0xAD, 0xDE]);
-        response.extend_from_slice(&[0x0C, 0x00, 0xE1, 0x1E, 0x5A, 0x00, 0x00, 0x00]);
-        // Note: wait_for_magic drains remaining bytes after the magic in one read call,
-        // so YMODEM responses (C, ACKs) get consumed. This is a mock limitation.
-        // We just verify the download command was sent; full flow is tested on
-        // hardware.
+        response.extend_from_slice(&SebootAck::HANDSHAKE_ACK);
         port.add_read_data(&response);
 
         let mut flasher = Ws63Flasher::with_cancel(port, 921600, CancelContext::none());
         let test_data = vec![0xBB; 100];
-        // The transfer will fail because 'C' and ACKs were drained by wait_for_magic,
-        // but we only care about verifying the download command was sent.
+        // The transfer will fail because the mock does not provide a YMODEM
+        // readiness byte, but we only care that the typed command was sent.
         let _result = flasher.try_download_binary(
             "test_partition.bin",
             &test_data,
@@ -2135,7 +3162,12 @@ mod tests {
     fn test_download_frame_erase_size_in_bytes() {
         // Test with a non-aligned length (100 bytes = 0x64)
         // Expected erase_size: (0x64 + 0xFFF) & !0xFFF = 0x1000
-        let frame = CommandFrame::download(0x00800000, 100, (100 + 0xFFF) & !0xFFF);
+        let frame = SebootFrame::download_flash_image(
+            0x00800000,
+            100,
+            (100 + 0xFFF) & !0xFFF,
+            FlashFormat::Normal,
+        );
         let data = frame.build();
 
         // Frame layout: Magic(4) + Len(2) + CMD(1) + SCMD(1) + addr(4) + len(4) +
@@ -2147,7 +3179,12 @@ mod tests {
         );
 
         // Test with exactly 4KB
-        let frame2 = CommandFrame::download(0x00800000, 0x1000, (0x1000u32 + 0xFFF) & !0xFFF);
+        let frame2 = SebootFrame::download_flash_image(
+            0x00800000,
+            0x1000,
+            (0x1000u32 + 0xFFF) & !0xFFF,
+            FlashFormat::Normal,
+        );
         let data2 = frame2.build();
         let erase_size2 = u32::from_le_bytes([data2[16], data2[17], data2[18], data2[19]]);
         assert_eq!(
@@ -2156,7 +3193,12 @@ mod tests {
         );
 
         // Test with 4KB + 1
-        let frame3 = CommandFrame::download(0x00800000, 0x1001, (0x1001u32 + 0xFFF) & !0xFFF);
+        let frame3 = SebootFrame::download_flash_image(
+            0x00800000,
+            0x1001,
+            (0x1001u32 + 0xFFF) & !0xFFF,
+            FlashFormat::Normal,
+        );
         let data3 = frame3.build();
         let erase_size3 = u32::from_le_bytes([data3[16], data3[17], data3[18], data3[19]]);
         assert_eq!(

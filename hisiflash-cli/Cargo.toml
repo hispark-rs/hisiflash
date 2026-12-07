@@ -40,12 +40,12 @@ log.workspace = true
 env_logger.workspace = true
 serialport.workspace = true
 crossterm.workspace = true
+tempfile.workspace = true
 
 # Internationalization
 rust-i18n = "3"
 sys-locale = "0.3"
 
 [dev-dependencies]
-tempfile.workspace = true
 assert_cmd = "2"
 predicates = "3"

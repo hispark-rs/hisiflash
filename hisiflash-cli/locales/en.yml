@@ -78,14 +78,15 @@ help.arguments_heading: "ARGUMENTS"
 help.options_heading: "OPTIONS"
 
 # Application-level help text
-app.about: "A cross-platform tool for flashing HiSilicon chips (WS63, BS2X series)"
-app.after_help: "Environment variables:\n  HISIFLASH_PORT              Default serial port\n  HISIFLASH_BAUD              Default baud rate (default: 921600)\n  HISIFLASH_CHIP              Default chip type (ws63, bs2x, bs25)\n  HISIFLASH_LANG              Language/locale (en, zh-CN)\n  HISIFLASH_NON_INTERACTIVE   Non-interactive mode (disable prompts)\n\nFor more information, visit: https://github.com/hispark-rs/hisiflash"
+app.about: "A cross-platform tool for flashing HiSilicon chips"
+app.after_help: "Environment variables:\n  HISIFLASH_PORT              Default serial port\n  HISIFLASH_BAUD              Transfer baud override (otherwise profile-specific)\n  HISIFLASH_CHIP              Default chip type (see --chip help)\n  HISIFLASH_LANG              Language/locale (en, zh-CN)\n  HISIFLASH_NON_INTERACTIVE   Non-interactive mode (disable prompts)\n\nFor more information, visit: https://github.com/hispark-rs/hisiflash"
 
 # Command descriptions
 cmd.flash.about: "Flash a FWPKG firmware package"
 cmd.write.about: "Write raw binary files to flash"
 cmd.write_program.about: "Write a single binary with program data"
 cmd.erase.about: "Erase flash memory"
+cmd.read.about: "Read a bounded flash range through LoaderBoot"
 cmd.info.about: "Show information about a firmware file"
 cmd.list_ports.about: "List available serial ports"
 cmd.monitor.about: "Open serial monitor"
@@ -96,7 +97,7 @@ cmd.help.about: "Print this message or the help of the given subcommand(s)"
 arg.port.help: "Serial port to use (auto-detected if not specified)"
 arg.baud.help: "Baud rate for data transfer"
 arg.chip.help: "Target chip type"
-arg.chip.long_help: "Target chip type\n\nPossible values:\n- ws63: WS63 chip \n- bs2x: BS2X series — shared SEBOOT serial path\n- bs25: BS25 — shared SEBOOT serial path"
+arg.chip.long_help: "Target chip type\n\nSerial profiles:\n- ws63, ws53, hi2113, hi2131, hi2131c, hi3322 (alias: 3322), hi3372\n- nb17, nb17e, nb18, socmn2, sw21\n- bs20, bs20c, bs20h, bs2x, bs21, bs21a, bs21e, bs22, bs26, bs27a\n- bs25: recognized, but the TypeSix backend is not implemented"
 arg.lang.help: "Language/locale for messages (e.g., en, zh-CN)"
 arg.verbose.help: "Verbose output level (-v, -vv, -vvv for increasing detail)"
 arg.quiet.help: "Quiet mode (suppress non-essential output)"
@@ -106,7 +107,7 @@ arg.list_all_ports.help: "List all available ports (including unknown types)"
 arg.config_path.help: "Path to a configuration file"
 
 # Flash command options
-arg.firmware.help: "Path to the FWPKG firmware file (auto-detected if omitted)"
+arg.firmware.help: "FWPKG firmware or context file (auto-detected only by flash when omitted)"
 arg.filter.help: "Only flash specified partitions (comma-separated)"
 arg.late_baud.help: "Use late baud rate change (after LoaderBoot)"
 arg.skip_verify.help: "Skip CRC verification"
@@ -114,16 +115,30 @@ arg.monitor.help: "Open serial monitor after flashing"
 arg.monitor_clean_output.help: "Enable cleaned output in post-flash monitor (filter non-printable control chars)"
 arg.monitor_raw.help: "Use raw serial output in post-flash monitor (no control-char filtering)"
 
+# Shared flash/write transfer options
+arg.erase_mode.help: "Erase policy: normal/0, all/1, none/2, or maintenance/3"
+arg.packet_size.help: "YMODEM packet size in bytes (1024, 2048, 4096, or 8192)"
+arg.burn_interval.help: "Boot ROM handshake/control interval in milliseconds (1-30)"
+arg.before_reset.help: "Require the profile AT reset before the Boot ROM handshake"
+arg.no_before_reset.help: "Disable the profile automatic AT reset before the Boot ROM handshake"
+arg.no_reset.help: "Do not reset the device after a successful flash or write"
+arg.allow_irreversible.help: "Allow irreversible OTP/eFuse partition writes"
+
 # Write command options
 arg.loaderboot.help: "LoaderBoot binary file"
 arg.bins.help: "Binary file to flash (format: file:address, can be repeated)"
 
 # Write-program command options
 arg.program.help: "Program binary file"
-arg.address.help: "Flash address for program"
+arg.address.help: "Flash start address (hexadecimal, for example 0x00800000)"
 
 # Erase command options
 arg.all.help: "Erase entire flash (required confirmation)"
+
+# Read command options
+arg.size.help: "Number of bytes to read (decimal or 0x-prefixed hexadecimal)"
+arg.output.help: "Destination file (must not already exist)"
+arg.reset.help: "Reset the device after a successful operation (disabled by default)"
 
 # Info/List-ports command options
 arg.json.help: "Output as JSON to stdout"

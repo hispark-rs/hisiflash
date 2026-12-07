@@ -4,7 +4,7 @@ use {
     crate::{Cli, CliError, config::Config, get_port, use_fancy_output, was_interrupted},
     anyhow::{Context, Result},
     console::style,
-    hisiflash::{ChipFamily, Flasher, Fwpkg},
+    hisiflash::{ChipProfile, FlashOptions, Flasher, Fwpkg, ResetPolicy},
     indicatif::{ProgressBar, ProgressStyle},
     rust_i18n::t,
     std::path::PathBuf,
@@ -16,6 +16,22 @@ fn ensure_not_interrupted() -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn validate_options_for_profile(chip: &ChipProfile, options: FlashOptions) -> Result<FlashOptions> {
+    let options = options.validate()?;
+    if options.before_reset == ResetPolicy::Always
+        && chip
+            .at_reset
+            .is_none()
+    {
+        return Err(hisiflash::Error::Unsupported(format!(
+            "{} has no configured AT reset command",
+            chip.name
+        ))
+        .into());
+    }
+    Ok(options)
 }
 
 /// Outcome of a flash operation.
@@ -36,7 +52,7 @@ pub(crate) struct FlashOutcome {
 /// underlying serial port stays open) so a subsequent `--monitor` step can
 /// inherit the handle. Otherwise the flasher is reset and closed before
 /// returning, matching the previous behaviour.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn cmd_flash(
     cli: &Cli,
     config: &mut Config,
@@ -45,9 +61,15 @@ pub(crate) fn cmd_flash(
     late_baud: bool,
     skip_verify: bool,
     loaderboot: Option<&PathBuf>,
-    chip: ChipFamily,
+    chip: &ChipProfile,
+    flash_options: FlashOptions,
+    reset_after: bool,
     keep_open: bool,
 ) -> Result<FlashOutcome> {
+    chip.validate_serial_backend()?;
+    let mut flash_options = validate_options_for_profile(chip, flash_options)?;
+    flash_options.verify_fwpkg_crc = !skip_verify;
+
     if !cli.quiet {
         eprintln!(
             "{} {}",
@@ -111,7 +133,8 @@ pub(crate) fn cmd_flash(
         );
     }
 
-    let mut flasher = chip.create_flasher(&port, effective_baud, late_baud, cli.verbose)?;
+    let mut flasher = (*chip).create_flasher(&port, effective_baud, late_baud, cli.verbose)?;
+    flasher.configure(flash_options)?;
     if let Err(err) = ensure_not_interrupted() {
         flasher.close();
         return Err(err);
@@ -192,39 +215,20 @@ pub(crate) fn cmd_flash(
     let mut current_partition = String::new();
 
     let flash_result = if let Some(loaderboot) = external_loaderboot.as_deref() {
-        let mut bin_data = Vec::new();
-        for bin in fwpkg.normal_bins() {
-            if let Some(names) = filter_slice {
-                if !names
-                    .iter()
-                    .any(|n| {
-                        bin.name
-                            .contains(n)
-                    })
-                {
-                    continue;
+        flasher.flash_fwpkg_with_loader(
+            loaderboot,
+            &fwpkg,
+            filter_slice,
+            &mut |name: &str, current: usize, total: usize| {
+                if name != current_partition {
+                    current_partition = name.to_string();
+                    pb.set_message(t!("flash.flashing", name = name).to_string());
                 }
-            }
-
-            bin_data.push((
-                fwpkg
-                    .bin_data(bin)?
-                    .to_vec(),
-                bin.burn_addr,
-            ));
-        }
-
-        if bin_data.is_empty() {
-            Err(hisiflash::Error::InvalidFwpkg(
-                "No non-LoaderBoot partitions selected for flashing".into(),
-            ))
-        } else {
-            let bins: Vec<(&[u8], u32)> = bin_data
-                .iter()
-                .map(|(data, addr)| (data.as_slice(), *addr))
-                .collect();
-            flasher.write_bins(loaderboot, &bins)
-        }
+                if let Some(pct) = (current * 100).checked_div(total) {
+                    pb.set_position(pct as u64);
+                }
+            },
+        )
     } else {
         flasher.flash_fwpkg(
             &fwpkg,
@@ -258,13 +262,14 @@ pub(crate) fn cmd_flash(
         eprintln!("{} {}", style("✓").green(), t!("common.complete"));
     }
 
-    // Reset device
-    if !cli.quiet {
-        eprintln!("{} {}", style("🔄").cyan(), t!("common.resetting"));
-    }
-    if let Err(err) = flasher.reset() {
-        flasher.close();
-        return Err(err.into());
+    if reset_after {
+        if !cli.quiet {
+            eprintln!("{} {}", style("🔄").cyan(), t!("common.resetting"));
+        }
+        if let Err(err) = flasher.reset() {
+            flasher.close();
+            return Err(err.into());
+        }
     }
 
     if !cli.quiet {
@@ -296,14 +301,20 @@ pub(crate) fn cmd_flash(
 }
 
 /// Write command implementation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_write(
     cli: &Cli,
     config: &mut Config,
     loaderboot: &PathBuf,
     bins: &[(PathBuf, u32)],
     late_baud: bool,
-    chip: ChipFamily,
+    chip: &ChipProfile,
+    flash_options: FlashOptions,
+    reset_after: bool,
 ) -> Result<()> {
+    chip.validate_serial_backend()?;
+    let flash_options = validate_options_for_profile(chip, flash_options)?;
+
     if !cli.quiet {
         eprintln!(
             "{} {}",
@@ -355,7 +366,8 @@ pub(crate) fn cmd_write(
         );
     }
 
-    let mut flasher = chip.create_flasher(&port, effective_baud, late_baud, cli.verbose)?;
+    let mut flasher = (*chip).create_flasher(&port, effective_baud, late_baud, cli.verbose)?;
+    flasher.configure(flash_options)?;
     if let Err(err) = ensure_not_interrupted() {
         flasher.close();
         return Err(err);
@@ -390,9 +402,11 @@ pub(crate) fn cmd_write(
         return Err(err);
     }
 
-    if let Err(err) = flasher.reset() {
-        flasher.close();
-        return Err(err.into());
+    if reset_after {
+        if let Err(err) = flasher.reset() {
+            flasher.close();
+            return Err(err.into());
+        }
     }
     flasher.close();
 
@@ -410,6 +424,7 @@ pub(crate) fn cmd_write(
 }
 
 /// Write program command implementation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_write_program(
     cli: &Cli,
     config: &mut Config,
@@ -417,8 +432,12 @@ pub(crate) fn cmd_write_program(
     program: PathBuf,
     address: u32,
     late_baud: bool,
-    chip: ChipFamily,
+    chip: &ChipProfile,
+    flash_options: FlashOptions,
+    reset_after: bool,
 ) -> Result<()> {
+    chip.validate_serial_backend()?;
+
     cmd_write(
         cli,
         config,
@@ -426,11 +445,23 @@ pub(crate) fn cmd_write_program(
         &[(program, address)],
         late_baud,
         chip,
+        flash_options,
+        reset_after,
     )
 }
 
 /// Erase command implementation.
-pub(crate) fn cmd_erase(cli: &Cli, config: &mut Config, all: bool, chip: ChipFamily) -> Result<()> {
+pub(crate) fn cmd_erase(
+    cli: &Cli,
+    config: &mut Config,
+    all: bool,
+    chip: &ChipProfile,
+    flash_options: FlashOptions,
+    reset_after: bool,
+) -> Result<()> {
+    chip.validate_serial_backend()?;
+    let flash_options = validate_options_for_profile(chip, flash_options)?;
+
     if !all {
         if !cli.quiet {
             eprintln!("{} {}", style("⚠").yellow(), t!("erase.use_all_flag"));
@@ -448,7 +479,8 @@ pub(crate) fn cmd_erase(cli: &Cli, config: &mut Config, all: bool, chip: ChipFam
         );
     }
 
-    let mut flasher = chip.create_flasher(&port, effective_baud, false, cli.verbose)?;
+    let mut flasher = (*chip).create_flasher(&port, effective_baud, false, cli.verbose)?;
+    flasher.configure(flash_options)?;
     if let Err(err) = ensure_not_interrupted() {
         flasher.close();
         return Err(err);
@@ -480,6 +512,12 @@ pub(crate) fn cmd_erase(cli: &Cli, config: &mut Config, all: bool, chip: ChipFam
     if let Err(err) = ensure_not_interrupted() {
         flasher.close();
         return Err(err);
+    }
+    if reset_after {
+        if let Err(err) = flasher.reset() {
+            flasher.close();
+            return Err(err.into());
+        }
     }
     flasher.close();
 

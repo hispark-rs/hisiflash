@@ -200,7 +200,11 @@ pub(crate) fn test_set_interrupted(value: bool) {
 #[cfg(feature = "native")]
 pub use port::{NativePort, NativePortEnumerator};
 // Ws63Flasher 不直接导出，只通过 Flasher trait 访问
-pub use target::{ChipConfig, ChipFamily, ChipOps, Flasher};
+pub use target::{
+    AtResetProfile, Availability, CHIP_PROFILES, ChipConfig, ChipFamily, ChipOps, ChipProfile,
+    EraseMode, FlashOptions, Flasher, ProtocolFamily, ResetPolicy, SUPPORTED_PACKET_SIZES,
+    ValidationStatus, default_profile_for_family, find_chip_profile,
+};
 // CancelContext is already defined in this module, no need to re-export
 pub use {
     device::{DetectedPort, DeviceKind, TransportKind, UsbDevice},
@@ -211,7 +215,9 @@ pub use {
         MonitorSession, clean_monitor_text, drain_utf8_lossy, format_monitor_output, split_utf8,
     },
     port::{Port, PortEnumerator, PortInfo, SerialConfig},
-    protocol::seboot::{CommandType, ImageType, SebootAck, SebootFrame, contains_handshake_ack},
+    protocol::seboot::{
+        CommandType, FlashFormat, ImageType, NvFlag, SebootAck, SebootFrame, contains_handshake_ack,
+    },
 };
 
 #[cfg(test)]
